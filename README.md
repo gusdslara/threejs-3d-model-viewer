@@ -14,6 +14,25 @@ bun run test:e2e     # testes de tela
 bun run test:ai      # testa com os modelos de IA reais (baixa ~1,5 GB)
 ```
 
+## Editor
+
+Aba **Editar**, com os modos do Blender que fazem sentido no navegador. Os atalhos são os mesmos (G, R, S, E, I, Ctrl+R, Ctrl+B, K, Tab…).
+
+| Área | O que há |
+| --- | --- |
+| Objeto | hierarquia, luzes, câmera, cursor 3D, Boolean, modificadores não destrutivos |
+| Edição | vértice/aresta/face, extrudar, inset, bevel, corte em anel, faca, costuras e UV |
+| Escultura | pincéis com simetria, Remesh |
+| Pintura | cor de vértice, textura e pesos |
+| Material | nós ligados ao Principled BSDF; na exportação GLB viram texturas |
+| Esqueleto | ossos, pesos automáticos, pose, IK, keyframes e linha do tempo |
+
+O eixo **Y** aponta para cima, como no glTF (no Blender é o Z). O projeto completo é salvo em `.studio3d`.
+
+Camadas: `core/mesh` e `core/editor` são funções puras sobre um documento imutável; `adapters/editor` desenha com
+Three.js; `state/editor.svelte.ts` liga os dois à tela. A cena só é redesenhada quando algo muda: quem altera o
+conteúdo fora de um evento de entrada precisa chamar `redraw()` ou `refresh()` do `EditorHost`.
+
 ## Abrir pelo dev-proxy
 
 ```bash
@@ -23,6 +42,10 @@ dev-proxy sync
 ```
 
 Use sempre o endereço **https**. Por HTTP o navegador bloqueia a GPU e o multi-thread.
+
+## Publicar na VPS
+
+`deployer up` envia o projeto, gera a imagem (`Dockerfile`) e publica em https://3d.gustavolara.pro (`vps-deploy.json`).
 
 ## IA local
 

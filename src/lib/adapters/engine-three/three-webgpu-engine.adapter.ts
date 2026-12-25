@@ -1,7 +1,7 @@
 import * as THREE from 'three';
-import { WebGPURenderer } from 'three/webgpu';
+import { SpriteNodeMaterial, WebGPURenderer } from 'three/webgpu';
+import { float, instancedBufferAttribute, uniform, uv } from 'three/tsl';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
@@ -9,10 +9,11 @@ import { PLYLoader } from 'three/addons/loaders/PLYLoader.js';
 import { SPZLoader } from 'three/addons/loaders/SPZLoader.js';
 import { SPLATLoader } from 'three/addons/loaders/SPLATLoader.js';
 import { KSPLATLoader } from 'three/addons/loaders/KSPLATLoader.js';
-import { SimplifyModifier } from 'three/addons/modifiers/SimplifyModifier.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { OBJExporter } from 'three/addons/exporters/OBJExporter.js';
 import { STLExporter } from 'three/addons/exporters/STLExporter.js';
+import { PLYExporter } from 'three/addons/exporters/PLYExporter.js';
+import type { EditorHost } from '$lib/adapters/editor/viewport';
 import type { GeneratedMesh } from '$lib/core/domain/neural-jobs';
 import type { ExportFormat, SceneStats } from '$lib/core/domain/mode';
 import type { LoadAssetInput, SceneEnginePort } from '$lib/ports/scene-engine.port';
@@ -24,46 +25,25 @@ import {
 	type DepthSplatBuffers
 } from '$lib/core/geometry/depth-to-mesh';
 import { decodeDotSplat, encodeDotSplat, encodePlyPoints } from '$lib/core/geometry/splat-codec';
-import {
-	applySculptBrush,
-	applyVertexPaintBrush,
-	type SculptBrushKind
-} from '$lib/core/geometry/mesh-ops';
-import {
-	computeAutoSkinWeights,
-	createRigPreset,
-	weightToHeatmapRgb,
-	type RigPresetKind
-} from '$lib/core/geometry/rigging';
-
 export type PrimitiveKind = 'cube' | 'sphere' | 'cylinder' | 'torus' | 'plane';
-export type TransformMode = 'translate' | 'rotate' | 'scale';
-
-export interface BoneInfo {
-	index: number;
-	name: string;
-	rotation: [number, number, number];
-}
+const WAKE_EVENTS = ['pointerdown', 'pointerup', 'click', 'wheel', 'keydown', 'keyup', 'input', 'change'] as const;
 
 export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 	private renderer: WebGPURenderer | null = null;
 	private scene = new THREE.Scene();
 	private camera = new THREE.PerspectiveCamera(45, 1, 0.05, 500);
 	private controls: OrbitControls | null = null;
-	private transformControls: TransformControls | null = null;
+	private ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.01, 1000);
+	private orthoOn = false;
+	private studioLights: THREE.Object3D[] = [];
+	private countsDirty = false;
+	private readonly splatSize = uniform(0.035);
+	private readonly splatOpacity = uniform(0.95);
 	private grid: THREE.GridHelper | null = null;
 	private modelRoot = new THREE.Group();
-	private skeletonHelper: THREE.SkeletonHelper | null = null;
-	private activeSkinnedMesh: THREE.SkinnedMesh | null = null;
-	private bones: THREE.Bone[] = [];
 	private currentSplats: DepthSplatBuffers | null = null;
 	private mixer: THREE.AnimationMixer | null = null;
 	private clips: THREE.AnimationClip[] = [];
-	private demoWaveActive = false;
-	private demoWaveTime = 0;
-
-	private raycaster = new THREE.Raycaster();
-	private pointer = new THREE.Vector2();
 	private resizeObserver: ResizeObserver | null = null;
 	private statsListeners = new Set<(stats: SceneStats) => void>();
 	private backend: 'webgpu' | 'webgl2' | 'initializing' = 'initializing';
@@ -71,10 +51,16 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 	private paused = false;
 	private wireframe = false;
 	private lastFrame = 0;
+	/** Até quando desenhar; cena parada não gasta GPU nem bateria. */
+	private awakeUntil = 0;
+	private resting = true;
+	private readonly wake = (): void => this.invalidate();
+	private readonly wakeOnHover = (e: PointerEvent): void => {
+		if (e.buttons || e.target === this.renderer?.domElement) this.invalidate();
+	};
 	private frameCount = 0;
 	private fps = 0;
 	private container: HTMLElement | null = null;
-	private savedOriginalColors = new Map<THREE.BufferGeometry, THREE.BufferAttribute | undefined>();
 	private currentStats: SceneStats = {
 		triangles: 0,
 		vertices: 0,
@@ -117,13 +103,6 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 		controls.update();
 		this.controls = controls;
 
-		const transformControls = new TransformControls(this.camera, renderer.domElement);
-		transformControls.addEventListener('dragging-changed', (ev) => {
-			controls.enabled = !ev.value;
-		});
-		this.scene.add(transformControls.getHelper());
-		this.transformControls = transformControls;
-
 		// Iluminação de estúdio
 		const hemi = new THREE.HemisphereLight('#d6e4ff', '#1e222b', 1.45);
 		this.scene.add(hemi);
@@ -135,6 +114,7 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 		const rim = new THREE.DirectionalLight('#78a6ff', 1.15);
 		rim.position.set(-8, 6, -10);
 		this.scene.add(rim);
+		this.studioLights = [hemi, key, rim];
 
 		const grid = new THREE.GridHelper(24, 24, '#384152', '#232833');
 		this.scene.add(grid);
@@ -144,6 +124,11 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 
 		this.resizeObserver = new ResizeObserver(() => this.handleResize());
 		this.resizeObserver.observe(container);
+
+		// Todo ajuste na tela começa por um destes eventos; o que é assíncrono chama invalidate()
+		for (const type of WAKE_EVENTS) window.addEventListener(type, this.wake, { capture: true, passive: true });
+		window.addEventListener('pointermove', this.wakeOnHover, { capture: true, passive: true });
+		document.addEventListener('visibilitychange', this.wake);
 
 		this.currentStats.backend = this.backend;
 		this.emitStats();
@@ -155,20 +140,74 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 		return this.renderer?.domElement ?? null;
 	}
 
+	/** Pede para redesenhar; a folga cobre recursos que ficam prontos um pouco depois. */
+	invalidate(): void {
+		this.awakeUntil = performance.now() + 400;
+	}
+
 	private handleResize(): void {
 		if (!this.container || !this.renderer) return;
 		const w = Math.max(this.container.clientWidth, 1);
 		const h = Math.max(this.container.clientHeight, 1);
 		this.camera.aspect = w / h;
 		this.camera.updateProjectionMatrix();
+		this.ortho.left = this.ortho.bottom * (w / h);
+		this.ortho.right = this.ortho.top * (w / h);
+		this.ortho.updateProjectionMatrix();
 		this.renderer.setSize(w, h, false);
 		// setSize apaga o canvas; sem redesenhar aqui ele pisca, ou fica vazio enquanto a IA pausa o desenho
-		this.renderer.render(this.scene, this.camera);
+		this.renderer.render(this.scene, this.activeCamera);
+	}
+
+	private get activeCamera(): THREE.PerspectiveCamera | THREE.OrthographicCamera {
+		return this.orthoOn ? this.ortho : this.camera;
+	}
+
+	/** O que o editor precisa da engine para desenhar na mesma cena. */
+	editorHost(): EditorHost {
+		return {
+			scene: this.scene,
+			root: this.modelRoot,
+			renderer: this.renderer!,
+			controls: this.controls!,
+			studioLights: this.studioLights,
+			camera: () => this.activeCamera,
+			setOrtho: (on) => this.setOrtho(on),
+			refresh: () => {
+				this.countsDirty = true;
+				this.invalidate();
+			},
+			redraw: () => this.invalidate()
+		};
+	}
+
+	/** Troca de projeção mantendo o enquadramento. */
+	private setOrtho(on: boolean): void {
+		if (!this.controls || on === this.orthoOn) return;
+		const target = this.controls.target;
+		const half = Math.tan((this.camera.fov * Math.PI) / 360);
+		if (on) {
+			const h = half * this.camera.position.distanceTo(target);
+			this.ortho.top = h;
+			this.ortho.bottom = -h;
+			this.ortho.left = -h * this.camera.aspect;
+			this.ortho.right = h * this.camera.aspect;
+			this.ortho.zoom = 1;
+			this.ortho.position.copy(this.camera.position);
+		} else {
+			const dir = this.ortho.position.clone().sub(target).normalize();
+			this.camera.position.copy(target).addScaledVector(dir, this.ortho.top / this.ortho.zoom / half);
+		}
+		this.orthoOn = on;
+		this.activeCamera.updateProjectionMatrix();
+		this.controls.object = this.activeCamera;
+		this.controls.update();
 	}
 
 	/** Para de desenhar (mantém o último quadro) enquanto a IA usa a GPU e a memória. */
 	setPaused(paused: boolean): void {
 		this.paused = paused;
+		this.invalidate();
 	}
 
 	private startLoop(): void {
@@ -183,16 +222,19 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 			prev = now;
 
 			if (this.mixer) this.mixer.update(dt);
-			if (this.demoWaveActive && this.bones.length > 0) {
-				this.demoWaveTime += dt;
-				const b1 = this.bones[1];
-				const b2 = this.bones[2];
-				if (b1) b1.rotation.z = Math.sin(this.demoWaveTime * 2.4) * 0.25;
-				if (b2) b2.rotation.z = Math.sin(this.demoWaveTime * 2.4 + 0.8) * 0.35;
+			if (this.controls?.update() || this.mixer) this.invalidate();
+			if (now > this.awakeUntil) {
+				this.resting = true;
+				if (this.countsDirty) this.refreshCounts();
+				return;
 			}
-
-			this.controls?.update();
-			this.renderer.render(this.scene, this.camera);
+			if (this.resting) {
+				// O tempo parado não entra na conta de quadros por segundo
+				this.resting = false;
+				this.lastFrame = now;
+				this.frameCount = 0;
+			}
+			this.renderer.render(this.scene, this.activeCamera);
 
 			this.frameCount++;
 			const elapsed = now - this.lastFrame;
@@ -202,28 +244,21 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 				this.lastFrame = now;
 				this.currentStats.fps = this.fps;
 				this.currentStats.drawCalls = this.renderer.info.render.calls ?? 0;
-				this.emitStats();
+				if (this.countsDirty) this.refreshCounts();
+				else this.emitStats();
 			}
 		};
 		this.rafId = requestAnimationFrame(tick);
 	}
 
 	private clearModel(): void {
-		this.transformControls?.detach();
-		if (this.skeletonHelper) {
-			this.scene.remove(this.skeletonHelper);
-			this.skeletonHelper.dispose();
-			this.skeletonHelper = null;
-		}
-		this.activeSkinnedMesh = null;
-		this.bones = [];
 		this.currentSplats = null;
-		this.demoWaveActive = false;
 		this.mixer?.stopAllAction();
 		this.mixer = null;
 		this.clips = [];
-		this.savedOriginalColors.clear();
 
+		// O editor cuida da própria limpeza
+		this.modelRoot.getObjectByName('editor')?.removeFromParent();
 		this.modelRoot.traverse((obj) => {
 			if (obj instanceof THREE.Mesh || obj instanceof THREE.Points) {
 				obj.geometry?.dispose();
@@ -262,11 +297,36 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 		}
 	}
 
+	/** Troca o que está carregado pelo conteúdo do editor. */
+	handOver(): THREE.Group {
+		this.clearModel();
+		return this.modelRoot;
+	}
+
+	get root(): THREE.Group {
+		return this.modelRoot;
+	}
+
+	/** Raiz com a animação desfeita, na pose em que o arquivo foi salvo. */
+	restRoot(): THREE.Group {
+		this.mixer?.stopAllAction();
+		this.modelRoot.updateMatrixWorld(true);
+		return this.modelRoot;
+	}
+
+	get animations(): readonly THREE.AnimationClip[] {
+		return this.clips;
+	}
+
 	private refreshCounts(): { vertices: number; triangles: number; splats: number } {
+		this.invalidate();
+		this.countsDirty = false;
 		let vertices = 0;
 		let triangles = 0;
 		let splats = 0;
 		this.modelRoot.traverse((child) => {
+			// Nomes com ponto são contornos e ajudas do editor
+			if (child.name.startsWith('.')) return;
 			if (child instanceof THREE.Mesh) {
 				const geo = child.geometry as THREE.BufferGeometry;
 				const pos = geo.getAttribute('position');
@@ -310,20 +370,43 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 			rgb[i * 3 + 2] = (splats.colors[i * 4 + 2] ?? 200) / 255;
 		}
 		geo.setAttribute('color', new THREE.BufferAttribute(rgb, 3));
-		const mat = new THREE.PointsMaterial({
-			size: pointSize,
-			vertexColors: true,
-			sizeAttenuation: true,
-			transparent: true,
-			opacity: 0.95
-		});
-		return new THREE.Points(geo, mat);
+		return new THREE.Points(geo, new THREE.PointsMaterial({ size: pointSize, vertexColors: true }));
 	}
 
-	async loadAsset(input: LoadAssetInput): Promise<{ vertices: number; triangles: number; splats: number }> {
+	/** O WebGPURenderer desenha THREE.Points com 1 px; cada ponto vira um disco instanciado de tamanho real. */
+	private drawPoints(object: THREE.Object3D): void {
+		const list: THREE.Points[] = [];
+		object.traverse((c) => c instanceof THREE.Points && list.push(c));
+		for (const p of list) {
+			const pos = p.geometry.getAttribute('position');
+			const col = p.geometry.getAttribute('color');
+			const source = p.material as THREE.PointsMaterial;
+			const xyz = new Float32Array(pos.count * 3);
+			const rgb = new Float32Array(pos.count * 3);
+			for (let i = 0; i < pos.count; i++) {
+				xyz.set([pos.getX(i), pos.getY(i), pos.getZ(i)], i * 3);
+				rgb.set(col ? [col.getX(i), col.getY(i), col.getZ(i)] : source.color.toArray(), i * 3);
+			}
+			this.splatSize.value = source.size;
+			const mat = new SpriteNodeMaterial({ transparent: true, alphaTest: 0.02 });
+			mat.positionNode = instancedBufferAttribute(new THREE.InstancedBufferAttribute(xyz, 3)) as never;
+			mat.colorNode = instancedBufferAttribute(new THREE.InstancedBufferAttribute(rgb, 3)) as never;
+			mat.scaleNode = this.splatSize;
+			mat.opacityNode = uv().sub(0.5).length().lessThan(0.5).select(this.splatOpacity, float(0)) as never;
+			const sprite = new THREE.Sprite(mat as unknown as THREE.SpriteMaterial) as THREE.Sprite & { count: number };
+			sprite.name = '.splats';
+			sprite.count = pos.count;
+			sprite.frustumCulled = false;
+			source.visible = false;
+			p.add(sprite);
+		}
+	}
+
+	/** Lê um arquivo sem mexer na cena. */
+	async parseAsset(input: LoadAssetInput): Promise<{ object: THREE.Object3D; clips: THREE.AnimationClip[]; splats: DepthSplatBuffers | null }> {
 		const ext = input.fileName.split('.').pop()?.toLowerCase() ?? 'glb';
 		let loaded: THREE.Object3D;
-		this.clips = [];
+		let clips: THREE.AnimationClip[] = [];
 		let splatData: DepthSplatBuffers | null = null;
 
 		if (ext === 'splat') {
@@ -357,7 +440,7 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 			if (ext === 'gltf' || ext === 'glb') {
 				const gltf = await new GLTFLoader().loadAsync(input.url);
 				loaded = gltf.scene;
-				this.clips = gltf.animations ?? [];
+				clips = gltf.animations ?? [];
 			} else if (ext === 'obj') {
 				loaded = await new OBJLoader().loadAsync(input.url);
 			} else if (ext === 'stl') {
@@ -378,7 +461,7 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 			if (ext === 'glb' || ext === 'gltf') {
 				const gltf = await new GLTFLoader().parseAsync(input.buffer, '');
 				loaded = gltf.scene;
-				this.clips = gltf.animations ?? [];
+				clips = gltf.animations ?? [];
 			} else if (ext === 'obj') {
 				loaded = new OBJLoader().parse(new TextDecoder().decode(input.buffer));
 			} else if (ext === 'stl') {
@@ -398,9 +481,15 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 		} else {
 			throw new Error('Nenhum arquivo ou URL informado.');
 		}
+		return { object: loaded, clips, splats: splatData };
+	}
 
+	async loadAsset(input: LoadAssetInput): Promise<{ vertices: number; triangles: number; splats: number }> {
+		const { object: loaded, clips, splats } = await this.parseAsset(input);
 		this.clearModel();
-		this.currentSplats = splatData;
+		this.clips = clips;
+		this.currentSplats = splats;
+		this.drawPoints(loaded);
 		this.modelRoot.add(loaded);
 		this.applyWireframe(this.wireframe);
 		this.fitCameraToObject(loaded);
@@ -447,6 +536,7 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 			};
 			this.currentSplats = splats;
 			const points = this.buildPointsFromSplats(splats, data.cellSize * 1.6);
+			this.drawPoints(points);
 			this.modelRoot.add(points);
 			this.fitCameraToObject(points);
 			return this.refreshCounts();
@@ -505,175 +595,12 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 		return this.refreshCounts();
 	}
 
-	setTransformMode(enabled: boolean, mode: TransformMode = 'translate'): void {
-		if (!this.transformControls) return;
-		if (!enabled) {
-			this.transformControls.detach();
-			return;
-		}
-		this.transformControls.setMode(mode);
-		if (this.modelRoot.children.length > 0) {
-			this.transformControls.attach(this.modelRoot);
-		}
-	}
-
-	getModelPositionsSnapshot(): { positions: Float32Array; normals: Float32Array } | null {
-		const mesh = this.getPrimaryMesh();
-		if (!mesh) return null;
-		const pos = mesh.geometry.getAttribute('position') as THREE.BufferAttribute | undefined;
-		if (!pos) return null;
-		if (!mesh.geometry.getAttribute('normal')) mesh.geometry.computeVertexNormals();
-		const norm = mesh.geometry.getAttribute('normal') as THREE.BufferAttribute;
-		return {
-			positions: new Float32Array(pos.array as Float32Array),
-			normals: new Float32Array(norm.array as Float32Array)
-		};
-	}
-
-	restoreModelPositions(positions: Float32Array, normals: Float32Array): void {
-		const mesh = this.getPrimaryMesh();
-		if (!mesh) return;
-		const pos = mesh.geometry.getAttribute('position') as THREE.BufferAttribute | undefined;
-		const norm = mesh.geometry.getAttribute('normal') as THREE.BufferAttribute | undefined;
-		if (pos && pos.array.length === positions.length) {
-			(pos.array as Float32Array).set(positions);
-			pos.needsUpdate = true;
-		}
-		if (norm && norm.array.length === normals.length) {
-			(norm.array as Float32Array).set(normals);
-			norm.needsUpdate = true;
-		}
-		mesh.geometry.computeBoundingSphere();
-	}
-
-	applyInteractiveSculpt(
-		clientX: number,
-		clientY: number,
-		kind: SculptBrushKind,
-		radius: number,
-		strength: number
-	): boolean {
-		const mesh = this.getPrimaryMesh();
-		const el = this.domElement;
-		if (!mesh || !el) return false;
-		const rect = el.getBoundingClientRect();
-		this.pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-		this.pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-		this.raycaster.setFromCamera(this.pointer, this.camera);
-		const hits = this.raycaster.intersectObject(mesh, false);
-		const hit = hits[0];
-		if (!hit) return false;
-
-		const localPt = mesh.worldToLocal(hit.point.clone());
-		const pos = mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
-		if (!mesh.geometry.getAttribute('normal')) mesh.geometry.computeVertexNormals();
-		const norm = mesh.geometry.getAttribute('normal') as THREE.BufferAttribute;
-		const n = hit.face ? hit.face.normal : new THREE.Vector3(0, 1, 0);
-
-		const changed = applySculptBrush(pos.array as Float32Array, norm.array as Float32Array, {
-			kind,
-			center: [localPt.x, localPt.y, localPt.z],
-			normal: [n.x, n.y, n.z],
-			radius,
-			strength
-		});
-		if (changed) {
-			pos.needsUpdate = true;
-			mesh.geometry.computeVertexNormals();
-			mesh.geometry.computeBoundingSphere();
-		}
-		return changed;
-	}
-
-	applyInteractivePaint(
-		clientX: number,
-		clientY: number,
-		hexColor: string,
-		radius: number,
-		opacity: number
-	): boolean {
-		const mesh = this.getPrimaryMesh();
-		const el = this.domElement;
-		if (!mesh || !el) return false;
-		const rect = el.getBoundingClientRect();
-		this.pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-		this.pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-		this.raycaster.setFromCamera(this.pointer, this.camera);
-		const hits = this.raycaster.intersectObject(mesh, false);
-		const hit = hits[0];
-		if (!hit) return false;
-
-		const geo = mesh.geometry;
-		const pos = geo.getAttribute('position') as THREE.BufferAttribute;
-		let col = geo.getAttribute('color') as THREE.BufferAttribute | undefined;
-		if (!col) {
-			const white = new Float32Array(pos.count * 3).fill(1);
-			col = new THREE.BufferAttribute(white, 3);
-			geo.setAttribute('color', col);
-		}
-		const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-		for (const mat of mats) {
-			if ('vertexColors' in mat && !(mat as THREE.MeshStandardMaterial).vertexColors) {
-				(mat as THREE.MeshStandardMaterial).vertexColors = true;
-				mat.needsUpdate = true;
-			}
-		}
-
-		const c = new THREE.Color(hexColor);
-		const localPt = mesh.worldToLocal(hit.point.clone());
-		const changed = applyVertexPaintBrush(
-			pos.array as Float32Array,
-			col.array as Float32Array,
-			[localPt.x, localPt.y, localPt.z],
-			radius,
-			[c.r, c.g, c.b],
-			opacity
-		);
-		if (changed) {
-			col.needsUpdate = true;
-		}
-		return changed;
-	}
-
-	async decimateCurrent(ratio: number): Promise<{ vertices: number; triangles: number; splats: number }> {
-		const mesh = this.getPrimaryMesh();
-		if (!mesh) return this.refreshCounts();
-		const pos = mesh.geometry.getAttribute('position');
-		if (!pos) return this.refreshCounts();
-		const targetRemove = Math.max(1, Math.floor(pos.count * Math.max(0.05, Math.min(0.85, ratio))));
-		const modifier = new SimplifyModifier();
-		const simplified = await modifier.modify(mesh.geometry, targetRemove);
-		simplified.computeVertexNormals();
-		mesh.geometry.dispose();
-		mesh.geometry = simplified;
-		return this.refreshCounts();
-	}
-
-	recalculateNormals(): void {
-		this.modelRoot.traverse((child) => {
-			if (child instanceof THREE.Mesh) {
-				child.geometry.computeVertexNormals();
-			}
-		});
-	}
-
 	setSplatPointSize(size: number): void {
-		this.modelRoot.traverse((child) => {
-			if (child instanceof THREE.Points && child.material instanceof THREE.PointsMaterial) {
-				child.material.size = size;
-				child.material.needsUpdate = true;
-			}
-		});
+		this.splatSize.value = size;
 	}
 
 	setSplatOpacity(opacity: number): void {
-		this.modelRoot.traverse((child) => {
-			if (child instanceof THREE.Points && child.material instanceof THREE.PointsMaterial) {
-				child.material.opacity = opacity;
-				child.material.transparent = opacity < 1;
-				child.material.needsUpdate = true;
-			}
-		});
+		this.splatOpacity.value = opacity;
 	}
 
 	async generateFromImage(
@@ -712,6 +639,7 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 				const splats = buildDepthSplats(smoothDepth, imgData.data, w, h, options.depthScale, 1);
 				this.currentSplats = splats;
 				const pts = this.buildPointsFromSplats(splats, 0.045);
+				this.drawPoints(pts);
 				this.modelRoot.add(pts);
 				this.fitCameraToObject(pts);
 				return this.refreshCounts();
@@ -759,155 +687,6 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 		}
 	}
 
-	async applyAutoRig(preset: RigPresetKind): Promise<BoneInfo[]> {
-		const mesh = this.getPrimaryMesh();
-		if (!mesh) throw new Error('Carregue ou crie uma malha antes de aplicar Rigging.');
-
-		const box = new THREE.Box3().setFromObject(mesh);
-		const size = box.getSize(new THREE.Vector3());
-		const height = Math.max(size.y, 1.0);
-
-		const specs = createRigPreset(preset, height);
-		const createdBones: THREE.Bone[] = specs.map((spec) => {
-			const b = new THREE.Bone();
-			b.name = spec.name;
-			b.position.set(spec.position[0], spec.position[1], spec.position[2]);
-			return b;
-		});
-
-		specs.forEach((spec, idx) => {
-			if (spec.parent >= 0) {
-				createdBones[spec.parent]?.add(createdBones[idx]!);
-			}
-		});
-
-		const rootBone = createdBones[0]!;
-		rootBone.updateMatrixWorld(true);
-		const boneWorldPositions: Array<[number, number, number]> = createdBones.map((b) => {
-			const wp = new THREE.Vector3();
-			b.getWorldPosition(wp);
-			return [wp.x, wp.y, wp.z];
-		});
-		const boneParents = specs.map((s) => s.parent);
-
-		const geo = mesh.geometry;
-		const pos = geo.getAttribute('position') as THREE.BufferAttribute;
-		const positionsArr = new Float32Array(pos.array as Float32Array);
-
-		// Executa em Web Worker quando disponível, senão inline
-		const skinResult = await new Promise<{ skinIndices: Uint16Array; skinWeights: Float32Array }>((resolve) => {
-			try {
-				const worker = new Worker(new URL('../../../workers/rigging.worker.ts', import.meta.url), {
-					type: 'module'
-				});
-				worker.onmessage = (ev) => {
-					worker.terminate();
-					resolve(ev.data as { skinIndices: Uint16Array; skinWeights: Float32Array });
-				};
-				worker.onerror = () => {
-					worker.terminate();
-					resolve(computeAutoSkinWeights(positionsArr, boneWorldPositions, boneParents));
-				};
-				worker.postMessage(
-					{ positions: positionsArr, boneWorldPositions, boneParents },
-					[positionsArr.buffer]
-				);
-			} catch {
-				resolve(computeAutoSkinWeights(positionsArr, boneWorldPositions, boneParents));
-			}
-		});
-
-		geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(skinResult.skinIndices, 4));
-		geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skinResult.skinWeights, 4));
-
-		const mat = mesh.material;
-		const skinned = new THREE.SkinnedMesh(geo, mat);
-		skinned.position.copy(mesh.position);
-		skinned.rotation.copy(mesh.rotation);
-		skinned.scale.copy(mesh.scale);
-		skinned.add(rootBone);
-
-		const skeleton = new THREE.Skeleton(createdBones);
-		skinned.bind(skeleton);
-
-		if (this.skeletonHelper) {
-			this.scene.remove(this.skeletonHelper);
-			this.skeletonHelper.dispose();
-		}
-		this.modelRoot.clear();
-		this.modelRoot.add(skinned);
-		const helper = new THREE.SkeletonHelper(skinned);
-		this.scene.add(helper);
-
-		this.activeSkinnedMesh = skinned;
-		this.bones = createdBones;
-		this.skeletonHelper = helper;
-
-		return this.getBonesInfo();
-	}
-
-	getBonesInfo(): BoneInfo[] {
-		return this.bones.map((b, index) => ({
-			index,
-			name: b.name,
-			rotation: [b.rotation.x, b.rotation.y, b.rotation.z]
-		}));
-	}
-
-	setBoneRotation(index: number, rx: number, ry: number, rz: number): void {
-		const b = this.bones[index];
-		if (!b) return;
-		b.rotation.set(rx, ry, rz);
-	}
-
-	showBoneWeightHeatmap(boneIndex: number | null): void {
-		const mesh = this.activeSkinnedMesh;
-		if (!mesh) return;
-		const geo = mesh.geometry;
-
-		if (boneIndex === null) {
-			const original = this.savedOriginalColors.get(geo);
-			if (original) geo.setAttribute('color', original);
-			else geo.deleteAttribute('color');
-			const mat = mesh.material as THREE.MeshStandardMaterial;
-			if ('vertexColors' in mat) {
-				mat.vertexColors = Boolean(original);
-				mat.needsUpdate = true;
-			}
-			return;
-		}
-
-		if (!this.savedOriginalColors.has(geo)) {
-			this.savedOriginalColors.set(geo, geo.getAttribute('color') as THREE.BufferAttribute | undefined);
-		}
-		const idxAttr = geo.getAttribute('skinIndex') as THREE.BufferAttribute | undefined;
-		const wAttr = geo.getAttribute('skinWeight') as THREE.BufferAttribute | undefined;
-		if (!idxAttr || !wAttr) return;
-
-		const colors = new Float32Array(idxAttr.count * 3);
-		for (let v = 0; v < idxAttr.count; v++) {
-			let wSum = 0;
-			for (let k = 0; k < 4; k++) {
-				const bIdx = idxAttr.array[v * 4 + k];
-				if (bIdx === boneIndex) wSum += Number(wAttr.array[v * 4 + k] ?? 0);
-			}
-			const [r, g, b] = weightToHeatmapRgb(wSum);
-			colors[v * 3] = r;
-			colors[v * 3 + 1] = g;
-			colors[v * 3 + 2] = b;
-		}
-		geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-		const mat = mesh.material as THREE.MeshStandardMaterial;
-		if ('vertexColors' in mat) {
-			mat.vertexColors = true;
-			mat.needsUpdate = true;
-		}
-	}
-
-	setDemoWaveActive(active: boolean): void {
-		this.demoWaveActive = active;
-	}
-
 	private applyWireframe(enabled: boolean): void {
 		this.modelRoot.traverse((child) => {
 			if (child instanceof THREE.Mesh) {
@@ -950,58 +729,55 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 		this.fitCameraToObject(this.modelRoot);
 	}
 
-	async exportCurrent(format: ExportFormat): Promise<Blob> {
+	/** Exporta o que está aberto ou, com root, a cena montada pelo editor. */
+	async exportCurrent(format: ExportFormat, root: THREE.Object3D = this.modelRoot, clips: THREE.AnimationClip[] = this.clips): Promise<Blob> {
+		const splats = root === this.modelRoot ? this.currentSplats : null;
 		if (format === 'splat') {
-			if (this.currentSplats) {
-				return new Blob([encodeDotSplat(this.currentSplats)], { type: 'application/octet-stream' });
-			}
-			const mesh = this.getPrimaryMesh();
-			if (mesh) {
-				const pos = mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
-				const count = pos.count;
-				const splats: DepthSplatBuffers = {
-					positions: new Float32Array(pos.array as Float32Array),
-					colors: new Uint8Array(count * 4).fill(210),
-					scales: new Float32Array(count * 3).fill(0.03),
-					rotations: new Uint8Array(count * 4).fill(128),
-					count
-				};
-				return new Blob([encodeDotSplat(splats)], { type: 'application/octet-stream' });
-			}
-			throw new Error('Nenhum dado para exportar como .splat.');
+			const data = splats ?? this.splatsFrom(root);
+			if (!data.count) throw new Error('Nenhum dado para exportar como .splat.');
+			return new Blob([encodeDotSplat(data)], { type: 'application/octet-stream' });
 		}
 		if (format === 'ply') {
-			if (this.currentSplats) {
-				return new Blob([encodePlyPoints(this.currentSplats.positions, this.currentSplats.colors)], {
-					type: 'text/plain;charset=utf-8'
-				});
-			}
-			const mesh = this.getPrimaryMesh();
-			if (mesh) {
-				const pos = mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
-				return new Blob([encodePlyPoints(pos.array as Float32Array)], {
-					type: 'text/plain;charset=utf-8'
-				});
-			}
-			throw new Error('Nenhum dado para exportar como .ply.');
-		}
-		if (format === 'glb' || format === 'gltf') {
-			const exporter = new GLTFExporter();
-			const result = await exporter.parseAsync(this.modelRoot, { binary: format === 'glb' });
-			if (result instanceof ArrayBuffer) {
-				return new Blob([result], { type: 'model/gltf-binary' });
-			}
-			return new Blob([JSON.stringify(result, null, 2)], { type: 'model/gltf+json' });
-		}
-		if (format === 'obj') {
-			const text = new OBJExporter().parse(this.modelRoot);
+			if (splats) return new Blob([encodePlyPoints(splats.positions, splats.colors)], { type: 'text/plain;charset=utf-8' });
+			const text = new PLYExporter().parse(root, () => undefined, {}) as string | null;
+			if (!text) throw new Error('Nenhum dado para exportar como .ply.');
 			return new Blob([text], { type: 'text/plain;charset=utf-8' });
 		}
-		if (format === 'stl') {
-			const data = new STLExporter().parse(this.modelRoot, { binary: true });
-			return new Blob([data], { type: 'application/octet-stream' });
+		if (format === 'glb' || format === 'gltf') {
+			const result = await new GLTFExporter().parseAsync(root, { binary: format === 'glb', animations: clips });
+			if (result instanceof ArrayBuffer) return new Blob([result], { type: 'model/gltf-binary' });
+			return new Blob([JSON.stringify(result, null, 2)], { type: 'model/gltf+json' });
 		}
+		if (format === 'obj') return new Blob([new OBJExporter().parse(root)], { type: 'text/plain;charset=utf-8' });
+		if (format === 'stl') return new Blob([new STLExporter().parse(root, { binary: true })], { type: 'application/octet-stream' });
 		throw new Error(`Exportação .${format} indisponível para esta cena.`);
+	}
+
+	/** Um splat por vértice de todas as malhas, com a cor do vértice quando existe. */
+	private splatsFrom(root: THREE.Object3D): DepthSplatBuffers {
+		const xyz: number[] = [];
+		const rgba: number[] = [];
+		const p = new THREE.Vector3();
+		const c = new THREE.Color();
+		root.updateMatrixWorld(true);
+		root.traverse((m) => {
+			if (!(m instanceof THREE.Mesh) || m.name.startsWith('.')) return;
+			const pos = m.geometry.getAttribute('position');
+			const col = m.geometry.getAttribute('color');
+			const base = (Array.isArray(m.material) ? m.material[0] : m.material) as THREE.MeshStandardMaterial;
+			for (let i = 0; i < pos.count; i++) {
+				p.fromBufferAttribute(pos, i).applyMatrix4(m.matrixWorld);
+				xyz.push(p.x, p.y, p.z);
+				if (col) c.fromBufferAttribute(col as THREE.BufferAttribute, i);
+				else c.copy(base.color ?? c.set('#d2d2d2'));
+				const [r, g, b] = c.clone().convertLinearToSRGB().toArray() as [number, number, number];
+				rgba.push(r * 255, g * 255, b * 255, 255);
+			}
+		});
+		const count = xyz.length / 3;
+		const rotations = new Uint8Array(count * 4).fill(128);
+		for (let i = 0; i < count; i++) rotations[i * 4] = 255;
+		return { positions: new Float32Array(xyz), colors: new Uint8Array(rgba.map((x) => Math.max(0, Math.min(255, Math.round(x))))), scales: new Float32Array(count * 3).fill(0.03), rotations, count };
 	}
 
 	onStats(cb: (stats: SceneStats) => void): () => void {
@@ -1021,11 +797,12 @@ export class ThreeWebGPUEngineAdapter implements SceneEnginePort {
 			cancelAnimationFrame(this.rafId);
 			this.rafId = null;
 		}
+		for (const type of WAKE_EVENTS) window.removeEventListener(type, this.wake, { capture: true });
+		window.removeEventListener('pointermove', this.wakeOnHover, { capture: true });
+		document.removeEventListener('visibilitychange', this.wake);
 		this.resizeObserver?.disconnect();
 		this.resizeObserver = null;
 		this.clearModel();
-		this.transformControls?.dispose();
-		this.transformControls = null;
 		this.controls?.dispose();
 		this.controls = null;
 		if (this.renderer) {

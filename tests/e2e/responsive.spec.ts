@@ -37,11 +37,12 @@ async function layoutProblems(page: Page, touch: boolean): Promise<string[]> {
 
 		const label = (el: Element) => (el.getAttribute('aria-label') ?? el.textContent ?? el.tagName).trim().slice(0, 30);
 		for (const el of document.querySelectorAll<HTMLElement>('button, a, select, textarea, input:not([type="file"])')) {
-			if (!el.checkVisibility() || el.closest('[inert]') || el.tabIndex < 0) continue;
+			// O quadro de nós tem pan e zoom próprios
+			if (!el.checkVisibility() || el.closest('[inert], [data-canvas]') || el.tabIndex < 0) continue;
 			// Caixas e sliders são acionados pela linha inteira do label
 			const target = (el.matches('input') && el.closest('label')) || el;
 			const box = target.getBoundingClientRect();
-			if (box.left < -0.5 || box.right > innerWidth + 0.5) problems.push(`fora da tela: ${label(el)}`);
+			if (!el.closest('[data-scroll]') && (box.left < -0.5 || box.right > innerWidth + 0.5)) problems.push(`fora da tela: ${label(el)}`);
 			if (touch && (box.width < 43.5 || box.height < 43.5)) {
 				problems.push(`alvo pequeno: ${label(el)} (${Math.round(box.width)}x${Math.round(box.height)})`);
 			}
@@ -85,15 +86,27 @@ for (const device of devices) {
 			// Com o painel aberto sobra uma área 3D utilizável
 			await mode(page, 'Editar');
 			await expect(panelContent(page)).toBeVisible();
-			await page.getByRole('button', { name: 'Esfera' }).click();
+			await expect(page.getByLabel('Modo do editor')).toBeVisible();
 			await expect(page.getByRole('button', { name: 'Resetar câmera' })).toBeInViewport({ ratio: 1 });
 			const open = (await page.locator('main').boundingBox())!;
 			expect(open.width).toBeGreaterThanOrEqual(Math.min(device.width, 440));
 			expect(open.height).toBeGreaterThanOrEqual(device.height * 0.42);
 
-			for (const tool of ['Sculpt', 'Decimate', 'Pintura', 'Rigging', 'Objeto']) {
-				await page.getByRole('button', { name: tool, exact: true }).click();
+			for (const tab of ['Cena', 'Objeto', 'Modific.', 'Material', 'Ferramenta']) {
+				await page.getByRole('tab', { name: tab }).click();
+				expect(await layoutProblems(page, device.touch), tab).toEqual([]);
+			}
+			for (const tool of ['edit', 'sculpt', 'vertex', 'texture', 'object']) {
+				await page.getByLabel('Modo do editor').selectOption(tool);
 				expect(await layoutProblems(page, device.touch), tool).toEqual([]);
+			}
+
+			for (const [on, editor] of [['object', 'Nós do material'], ['edit', 'Editor de UV'], ['object', 'Linha do tempo']] as const) {
+				await page.getByLabel('Modo do editor').selectOption(on);
+				await page.getByRole('button', { name: /^(Vista|Ações e vista)$/ }).click();
+				await page.getByRole('menuitemcheckbox', { name: editor }).click();
+				expect(await layoutProblems(page, device.touch), editor).toEqual([]);
+				await page.getByRole('button', { name: 'Fechar editor' }).click();
 			}
 
 			await mode(page, 'Gerar IA');
@@ -123,7 +136,7 @@ for (const device of devices) {
 			await page.addInitScript(() => Object.defineProperty(window, 'isSecureContext', { get: () => false }));
 			await openStudio(page);
 			await page
-				.locator('input[type="file"][accept^=".glb"]')
+				.locator('input[type="file"][accept*=".studio3d"]')
 				.setInputFiles({ name: 'quebrado.glb', mimeType: 'model/gltf-binary', buffer: Buffer.from('arquivo inválido') });
 			await expect(page.getByRole('alert')).toBeVisible();
 			await expect(page.getByRole('link', { name: 'Abrir em HTTPS' })).toBeInViewport({ ratio: 1 });
@@ -202,8 +215,11 @@ test.describe('gestos no celular', () => {
 	test('no toque dá para girar a câmera ou esculpir, sem rolar a página', async ({ page }) => {
 		await openStudio(page);
 		await mode(page, 'Editar');
-		await page.getByRole('button', { name: 'Esfera' }).click();
-		await page.getByRole('button', { name: 'Sculpt', exact: true }).click();
+		await page.getByLabel('Modo do editor').selectOption('sculpt');
+		// Um cubo de 6 faces não tem vértice sob o pincel
+		await page.getByRole('button', { name: 'Refazer malha para esculpir' }).click();
+		await expect(page.getByText(/24\.576 faces/)).toBeVisible();
+		await page.getByRole('button', { name: 'Girar câmera' }).click();
 		const touches = await countCanvasTouches(page);
 		const undo = page.getByRole('button', { name: 'Desfazer' });
 		const main = (await page.locator('main').boundingBox())!;
@@ -211,11 +227,13 @@ test.describe('gestos no celular', () => {
 
 		await swipe(page, x, y, y + 30, 40);
 		expect(await touches()).toBe(1);
-		await expect(undo).toBeDisabled();
 
-		await page.getByRole('button', { name: 'Esculpir' }).click();
+		await page.getByRole('button', { name: 'Pincel', exact: true }).click();
 		await swipe(page, x, y, y + 20, 20);
-		await expect(undo).toBeEnabled();
+		// Desfaz o traço, não o Remesh: prova que o dedo esculpiu
+		await undo.click();
+		await expect(page.getByText('Desfeito: Desenhar')).toBeVisible();
+		await expect(page.getByText(/24\.576 faces/)).toBeVisible();
 		// O traço não chegou aos controles de câmera
 		expect(await touches()).toBe(1);
 		expect(await page.evaluate(() => [scrollX, scrollY])).toEqual([0, 0]);

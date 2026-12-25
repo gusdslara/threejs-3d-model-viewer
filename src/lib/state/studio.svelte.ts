@@ -1,11 +1,6 @@
 import { base } from '$app/paths';
 import { BrowserCapabilitiesAdapter } from '$lib/adapters/capabilities/browser-capabilities.adapter';
-import {
-	ThreeWebGPUEngineAdapter,
-	type BoneInfo,
-	type PrimitiveKind,
-	type TransformMode
-} from '$lib/adapters/engine-three/three-webgpu-engine.adapter';
+import { ThreeWebGPUEngineAdapter, type PrimitiveKind } from '$lib/adapters/engine-three/three-webgpu-engine.adapter';
 import { LocalProjectStorageAdapter } from '$lib/adapters/storage/local-project-storage.adapter';
 import { clearAiModelCache, getStorageUsage } from '$lib/adapters/storage/ai-model-cache.adapter';
 import {
@@ -19,10 +14,9 @@ import { toDepthMap } from '$lib/adapters/ai/depth-map';
 import { findModel, modelsForOutput, type AiProgressEvent, type GenerateOutput } from '$lib/core/domain/generation';
 import type { NeuralDevice, NeuralJob, NeuralJobResults } from '$lib/core/domain/neural-jobs';
 import type { RuntimeCapabilities } from '$lib/core/domain/capabilities';
-import type { EditTool, ExportFormat, SceneStats, WorkspaceMode } from '$lib/core/domain/mode';
-import { HistoryStack, type SavedProjectMeta } from '$lib/core/domain/project';
-import type { SculptBrushKind } from '$lib/core/geometry/mesh-ops';
-import type { RigPresetKind } from '$lib/core/geometry/rigging';
+import type { ExportFormat, SceneStats, WorkspaceMode } from '$lib/core/domain/mode';
+import type { SavedProjectMeta } from '$lib/core/domain/project';
+import { EditorState } from './editor.svelte';
 
 export interface DemoModelOption {
 	id: string;
@@ -45,17 +39,17 @@ export const DEMO_MODELS: readonly DemoModelOption[] = [
 	},
 	{
 		id: 'studio-sphere',
-		name: 'Esfera (Sculpt/Rig)',
+		name: 'Esfera',
 		kind: 'primitive',
 		primitive: 'sphere',
-		description: 'Subdividida, pronta para esculpir e riggar'
+		description: 'Subdividida, pronta para esculpir'
 	},
 	{
 		id: 'studio-torus',
-		name: 'Torus (Pintura)',
+		name: 'Torus',
 		kind: 'primitive',
 		primitive: 'torus',
-		description: 'Anel 3D para testar luz, decimate e pintura'
+		description: 'Anel 3D para testar luz e pintura'
 	},
 	{
 		id: 'studio-cube',
@@ -66,13 +60,19 @@ export const DEMO_MODELS: readonly DemoModelOption[] = [
 	}
 ];
 
+const isProject = (fileName: string): boolean => /\.studio3d$/i.test(fileName);
+
 export class StudioState {
 	mode = $state<WorkspaceMode>('view');
-	editTool = $state<EditTool>('transform');
 	activeAssetName = $state<string>('Cena vazia');
 	activeFileName = $state<string>('');
 	activeBuffer = $state<ArrayBuffer | null>(null);
-	hasModel = $state(false);
+	/** Há algo aberto fora do editor (arquivo, demo ou geração). */
+	private loaded = $state(false);
+	/** A cena pertence ao editor: ele desenha, salva e exporta. */
+	editorOwns = $state(false);
+	/** Modelos gerados entram na cena do editor em vez de substituí-la. */
+	addToScene = $state(true);
 	isLoading = $state(false);
 	errorMessage = $state<string | null>(null);
 	statusMessage = $state<string>('Pronto — abra um arquivo, escolha um demo ou gere com IA');
@@ -92,19 +92,6 @@ export class StudioState {
 		backend: 'initializing',
 		fps: 0
 	});
-
-	// Estado de edição (Fase 2)
-	transformActive = $state(false);
-	transformMode = $state<TransformMode>('translate');
-	sculptBrush = $state<SculptBrushKind>('inflate');
-	sculptRadius = $state(0.45);
-	sculptStrength = $state(0.6);
-	paintColor = $state('#4f8cff');
-	paintRadius = $state(0.4);
-	paintOpacity = $state(0.8);
-	decimateRatio = $state(0.3);
-	canUndo = $state(false);
-	canRedo = $state(false);
 
 	// Estado de geração (Fase 3)
 	depthScale = $state(0.85);
@@ -130,22 +117,22 @@ export class StudioState {
 	lastDepthPreviewUrl = $state<string | null>(null);
 	lastAiSummary = $state<string | null>(null);
 
-	// Estado de Splatting & Rigging (Fase 4)
 	splatPointSize = $state(0.04);
 	splatOpacity = $state(0.95);
-	rigPreset = $state<RigPresetKind>('humanoid');
-	bones = $state<BoneInfo[]>([]);
-	selectedBoneIndex = $state<number>(0);
-	showWeightHeatmap = $state(false);
-	demoWave = $state(false);
-
 	readonly engine = new ThreeWebGPUEngineAdapter();
-	readonly history = new HistoryStack();
+	readonly editor = new EditorState();
 	private readonly capsAdapter = new BrowserCapabilitiesAdapter();
 	private readonly storage = new LocalProjectStorageAdapter();
 	private jobAbort: AbortController | null = null;
 	private unsubStats: (() => void) | null = null;
-	private preStrokeSnapshot: { positions: Float32Array; normals: Float32Array } | null = null;
+
+	get hasModel(): boolean {
+		return this.editorOwns ? this.editor.hasContent : this.loaded;
+	}
+
+	get canAddToScene(): boolean {
+		return this.editorOwns && this.editor.hasContent && this.output !== 'splat';
+	}
 
 	async initViewport(container: HTMLElement): Promise<void> {
 		this.errorMessage = null;
@@ -156,6 +143,7 @@ export class StudioState {
 				this.stats = s;
 			});
 			const backend = await this.engine.mount(container);
+			this.editor.attach(this.engine.editorHost());
 			this.statusMessage = `Engine pronta (${backend.toUpperCase()}) — cena vazia`;
 			await Promise.all([this.refreshLibrary(), this.refreshStorageUsage(), this.recoverInterruptedJob()]);
 		} catch (err) {
@@ -177,53 +165,63 @@ export class StudioState {
 				: 'Os modelos já baixados foram mantidos: feche outros aplicativos e tente de novo.');
 	}
 
-	private syncHistoryFlags(): void {
-		this.canUndo = this.history.canUndo;
-		this.canRedo = this.history.canRedo;
-	}
-
 	setMode(next: WorkspaceMode): void {
+		if (next === 'edit' && !this.enterEditor()) return;
+		if (next !== 'edit') this.editor.close();
 		this.mode = next;
-		const showGizmo = next === 'edit' && this.editTool === 'transform' && this.transformActive;
-		this.engine.setTransformMode(showGizmo, this.transformMode);
 	}
 
-	setEditTool(tool: EditTool): void {
-		this.editTool = tool;
-		const showGizmo = this.mode === 'edit' && tool === 'transform' && this.transformActive;
-		this.engine.setTransformMode(showGizmo, this.transformMode);
-		if (tool !== 'rig' && this.showWeightHeatmap) {
-			this.showWeightHeatmap = false;
-			this.engine.showBoneWeightHeatmap(null);
+	/** Passa para o editor o que estiver aberto; sem nada, começa com um cubo, como no Blender. */
+	private enterEditor(): boolean {
+		if (!this.editorOwns) {
+			if (this.loaded && this.stats.triangles === 0 && this.stats.splats > 0) {
+				this.errorMessage = 'Splats são uma nuvem de pontos, sem malha para editar. Gere ou abra um modelo do tipo Objeto 3D.';
+				return false;
+			}
+			if (this.loaded) {
+				this.editor.adopt(this.engine.restRoot(), this.activeAssetName, this.engine.animations);
+			} else {
+				this.editor.startWithCube();
+				this.activeAssetName = 'Nova cena';
+			}
+			this.engine.handOver();
+			this.editorOwns = true;
+			this.loaded = false;
+			this.activeBuffer = null;
 		}
+		this.engine.setAutoRotate(false);
+		this.autoRotate = false;
+		if (this.wireframe) this.toggleWireframe();
+		this.editor.open();
+		return true;
 	}
 
-	toggleTransformGizmo(active?: boolean): void {
-		this.transformActive = active ?? !this.transformActive;
-		this.engine.setTransformMode(
-			this.mode === 'edit' && this.editTool === 'transform' && this.transformActive,
-			this.transformMode
-		);
+	/** Um modelo novo tomou a cena; se estava editando, ele já entra no editor. */
+	private took(name: string, fileName: string, buffer: ArrayBuffer | null): void {
+		this.editorOwns = false;
+		this.editor.reset();
+		this.loaded = true;
+		this.activeAssetName = name;
+		this.activeFileName = fileName;
+		this.activeBuffer = buffer;
+		if (this.mode === 'edit' && !this.enterEditor()) this.setMode('view');
 	}
 
-	setTransformMode(mode: TransformMode): void {
-		this.transformMode = mode;
-		this.transformActive = true;
-		this.engine.setTransformMode(this.mode === 'edit' && this.editTool === 'transform', mode);
+	resetCamera(): void {
+		if (this.editorOwns) this.editor.home();
+		else this.engine.resetCamera();
 	}
 
 	newScene(): void {
 		this.engine.clearScene();
+		this.editorOwns = false;
+		this.editor.reset();
 		this.activeAssetName = 'Cena vazia';
 		this.activeFileName = '';
 		this.activeBuffer = null;
-		this.hasModel = false;
-		this.bones = [];
-		this.showWeightHeatmap = false;
-		this.demoWave = false;
+		this.loaded = false;
 		this.errorMessage = null;
-		this.history.clear();
-		this.syncHistoryFlags();
+		if (this.mode === 'edit') this.enterEditor();
 		this.statusMessage = 'Nova cena vazia';
 	}
 
@@ -233,8 +231,7 @@ export class StudioState {
 		if (demo.kind === 'gltf' && demo.url && demo.fileName) {
 			await this.loadFromUrl(demo.name, `${base}${demo.url}`, demo.fileName);
 		} else if (demo.primitive) {
-			this.spawnPrimitive(demo.primitive);
-			this.activeAssetName = demo.name;
+			this.spawnPrimitive(demo.primitive, demo.name);
 		}
 	}
 
@@ -380,6 +377,7 @@ export class StudioState {
 		const started = performance.now();
 		const model = findModel(this.imageModelId);
 		const output = this.output === 'splat' ? 'splat' : 'mesh';
+		const merge = this.canAddToScene && this.addToScene;
 		let counts: { triangles: number; splats: number };
 		let device: NeuralDevice;
 
@@ -417,13 +415,9 @@ export class StudioState {
 			device = raw.device;
 		}
 
-		this.activeAssetName = this.sourceName || 'modelo-ia';
-		this.activeFileName = `${this.activeAssetName}.${output === 'splat' ? 'splat' : 'glb'}`;
-		this.activeBuffer = null;
-		this.hasModel = true;
-		this.bones = [];
-		this.history.clear();
-		this.syncHistoryFlags();
+		const name = this.sourceName || 'modelo-ia';
+		if (merge) this.mergeRoot(name);
+		else this.took(name, `${name}.${output === 'splat' ? 'splat' : 'glb'}`, null);
 		this.lastAiSummary = this.summary(model.id, device, started);
 		this.statusMessage =
 			output === 'splat'
@@ -431,130 +425,35 @@ export class StudioState {
 				: `Modelo gerado: ${counts.triangles.toLocaleString('pt-BR')} triângulos`;
 	}
 
-	spawnPrimitive(kind: PrimitiveKind): void {
-		this.engine.spawnPrimitive(kind);
-		this.activeAssetName = `Primitiva ${kind}`;
-		this.activeFileName = `${kind}.glb`;
-		this.activeBuffer = null;
-		this.hasModel = true;
-		this.bones = [];
-		this.history.clear();
-		this.syncHistoryFlags();
-		this.statusMessage = `Criado ${kind}`;
+	/** Move o que a engine acabou de carregar para dentro da cena do editor. */
+	private mergeRoot(name: string): void {
+		const editing = this.mode === 'edit';
+		this.editor.open();
+		this.editor.merge(this.engine.root, name);
+		this.engine.handOver();
+		this.editor.sync();
+		if (!editing) this.editor.close();
 	}
 
-	beginInteractiveStroke(): void {
-		if (this.mode === 'edit' && this.editTool === 'sculpt') {
-			this.preStrokeSnapshot = this.engine.getModelPositionsSnapshot();
-		}
-	}
-
-	applyPointerEdit(clientX: number, clientY: number): boolean {
-		if (this.mode !== 'edit') return false;
-		if (this.editTool === 'sculpt') {
-			return this.engine.applyInteractiveSculpt(
-				clientX,
-				clientY,
-				this.sculptBrush,
-				this.sculptRadius,
-				this.sculptStrength
-			);
-		}
-		if (this.editTool === 'paint') {
-			return this.engine.applyInteractivePaint(
-				clientX,
-				clientY,
-				this.paintColor,
-				this.paintRadius,
-				this.paintOpacity
-			);
-		}
-		return false;
-	}
-
-	commitInteractiveStroke(): void {
-		if (!this.preStrokeSnapshot) return;
-		const before = this.preStrokeSnapshot;
-		const after = this.engine.getModelPositionsSnapshot();
-		this.preStrokeSnapshot = null;
-		if (!after) return;
-
-		this.history.push({
-			label: `Sculpt (${this.sculptBrush})`,
-			byteSize: before.positions.byteLength + after.positions.byteLength,
-			execute: () => this.engine.restoreModelPositions(after.positions, after.normals),
-			undo: () => this.engine.restoreModelPositions(before.positions, before.normals)
-		});
-		this.syncHistoryFlags();
-	}
-
-	async undo(): Promise<void> {
-		const cmd = await this.history.undo();
-		this.syncHistoryFlags();
-		if (cmd) this.statusMessage = `Desfeito: ${cmd.label}`;
-	}
-
-	async redo(): Promise<void> {
-		const cmd = await this.history.redo();
-		this.syncHistoryFlags();
-		if (cmd) this.statusMessage = `Refeito: ${cmd.label}`;
-	}
-
-	async decimate(): Promise<void> {
-		try {
-			const counts = await this.engine.decimateCurrent(this.decimateRatio);
-			this.activeBuffer = null;
-			this.statusMessage = `Malha simplificada: ${counts.triangles.toLocaleString('pt-BR')} tris`;
-		} catch (err) {
-			this.errorMessage = err instanceof Error ? err.message : String(err);
-		}
-	}
-
-	recalculateNormals(): void {
-		this.engine.recalculateNormals();
-		this.statusMessage = 'Normais recalculadas';
-	}
-
-	async applyRig(): Promise<void> {
+	/** Importar do editor: soma o arquivo à cena. */
+	async importIntoScene(file: File): Promise<void> {
 		this.isLoading = true;
-		this.errorMessage = null;
-		this.statusMessage = `Aplicando auto-rig (${this.rigPreset})...`;
 		try {
-			this.bones = await this.engine.applyAutoRig(this.rigPreset);
-			this.selectedBoneIndex = 0;
-			this.activeBuffer = null;
-			this.statusMessage = `Esqueleto criado (${this.bones.length} ossos)`;
+			const name = file.name.replace(/\.[^.]+$/, '');
+			const { object, clips } = await this.engine.parseAsset({ name, kind: 'mesh', buffer: await file.arrayBuffer(), fileName: file.name });
+			this.editor.merge(object, name, clips);
 		} catch (err) {
-			this.errorMessage = err instanceof Error ? err.message : String(err);
+			console.warn('[studio] importação falhou:', err);
+			this.errorMessage = `Não foi possível importar "${file.name}".`;
 		} finally {
 			this.isLoading = false;
 		}
 	}
 
-	setBoneRotationAxis(axis: 0 | 1 | 2, value: number): void {
-		const b = this.bones[this.selectedBoneIndex];
-		if (!b) return;
-		const rot: [number, number, number] = [...b.rotation];
-		rot[axis] = value;
-		b.rotation = rot;
-		this.engine.setBoneRotation(b.index, rot[0], rot[1], rot[2]);
-	}
-
-	toggleHeatmap(): void {
-		this.showWeightHeatmap = !this.showWeightHeatmap;
-		this.engine.showBoneWeightHeatmap(this.showWeightHeatmap ? this.selectedBoneIndex : null);
-	}
-
-	selectBone(index: number): void {
-		this.selectedBoneIndex = index;
-		if (this.showWeightHeatmap) {
-			this.engine.showBoneWeightHeatmap(index);
-		}
-	}
-
-	toggleDemoWave(): void {
-		this.demoWave = !this.demoWave;
-		this.engine.setDemoWaveActive(this.demoWave);
+	private spawnPrimitive(kind: PrimitiveKind, name: string): void {
+		this.engine.spawnPrimitive(kind);
+		this.took(name, `${kind}.glb`, null);
+		this.statusMessage = `${name} criado`;
 	}
 
 	setSplatPointSize(size: number): void {
@@ -567,28 +466,13 @@ export class StudioState {
 		this.engine.setSplatOpacity(opacity);
 	}
 
-	async openDemoFalcon(): Promise<void> {
-		await this.loadFromUrl(
-			'Millennium Falcon',
-			`${base}/demos/millennium_falcon/scene.gltf`,
-			'scene.gltf'
-		);
-	}
-
-	async loadFromUrl(name: string, url: string, fileName: string, targetMode?: WorkspaceMode): Promise<void> {
+	async loadFromUrl(name: string, url: string, fileName: string): Promise<void> {
 		this.isLoading = true;
 		this.errorMessage = null;
 		this.statusMessage = `Carregando ${name}...`;
 		try {
 			await this.engine.loadAsset({ name, kind: 'mesh', url, fileName });
-			this.activeAssetName = name;
-			this.activeFileName = fileName;
-			this.activeBuffer = null;
-			this.hasModel = true;
-			this.bones = [];
-			this.history.clear();
-			this.syncHistoryFlags();
-			if (targetMode) this.setMode(targetMode);
+			this.took(name, fileName, null);
 			this.statusMessage = `${name} carregado`;
 		} catch (err) {
 			this.errorMessage = err instanceof Error ? err.message : String(err);
@@ -598,26 +482,23 @@ export class StudioState {
 		}
 	}
 
-	async loadLocalFile(file: File, targetMode?: WorkspaceMode): Promise<void> {
+	async loadLocalFile(file: File): Promise<void> {
 		this.isLoading = true;
 		this.errorMessage = null;
 		this.statusMessage = `Abrindo ${file.name}...`;
 		try {
 			const buffer = await file.arrayBuffer();
+			const name = file.name.replace(/\.[^.]+$/, '');
+			if (isProject(file.name)) await this.openProject(name, buffer, 'edit');
+			else {
 			await this.engine.loadAsset({
-				name: file.name.replace(/\.[^.]+$/, ''),
+				name,
 				kind: file.name.match(/\.(splat|spz|ksplat)$/i) ? 'splat' : 'mesh',
 				buffer,
 				fileName: file.name
 			});
-			this.activeAssetName = file.name.replace(/\.[^.]+$/, '');
-			this.activeFileName = file.name;
-			this.activeBuffer = buffer;
-			this.hasModel = true;
-			this.bones = [];
-			this.history.clear();
-			this.syncHistoryFlags();
-			if (targetMode) this.setMode(targetMode);
+				this.took(name, file.name, buffer);
+			}
 			this.statusMessage = `${file.name} aberto`;
 		} catch (err) {
 			console.warn('[studio] arquivo não abriu:', err);
@@ -628,23 +509,66 @@ export class StudioState {
 		}
 	}
 
+	private async openProject(name: string, buffer: ArrayBuffer, mode: WorkspaceMode): Promise<void> {
+		await this.editor.load(buffer);
+		this.engine.handOver();
+		this.editorOwns = true;
+		this.loaded = false;
+		this.activeAssetName = name;
+		this.activeBuffer = null;
+		this.editor.open();
+		this.editor.home();
+		this.mode = mode;
+		if (mode !== 'edit') this.editor.close();
+	}
+
+	/** Baixa o projeto completo do editor: objetos, nós, texturas, ossos e animação. */
+	async downloadProject(): Promise<void> {
+		try {
+			this.download(new Blob([await this.editor.save()]), 'studio3d');
+		} catch (err) {
+			this.errorMessage = err instanceof Error ? err.message : String(err);
+		}
+	}
+
+	async renderImage(width: number, height: number): Promise<void> {
+		try {
+			this.download(await this.editor.render(width, height), 'png');
+			this.statusMessage = 'Imagem renderizada';
+		} catch (err) {
+			this.errorMessage = err instanceof Error ? err.message : String(err);
+		}
+	}
+
+	private download(blob: Blob, extension: string): void {
+		const url = URL.createObjectURL(blob);
+		const a = document.createElement('a');
+		a.href = url;
+		a.download = `${this.activeAssetName || 'modelo'}.${extension}`;
+		a.click();
+		// O download começa depois do clique; revogar na hora cancela em alguns navegadores
+		setTimeout(() => URL.revokeObjectURL(url), 30_000);
+	}
+
 	async saveCurrentToLibrary(): Promise<void> {
 		try {
-			const blob = this.activeBuffer
-				? new Blob([this.activeBuffer])
-				: await this.engine.exportCurrent(this.stats.splats > 0 && this.stats.triangles === 0 ? 'splat' : 'glb');
+			const isSplat = !this.editorOwns && this.stats.splats > 0 && this.stats.triangles === 0;
+			const blob = this.editorOwns
+				? new Blob([await this.editor.save()])
+				: this.activeBuffer
+					? new Blob([this.activeBuffer])
+					: await this.engine.exportCurrent(isSplat ? 'splat' : 'glb');
 			const buffer = await blob.arrayBuffer();
 			// randomUUID não existe em páginas HTTP comuns
 			const id = crypto.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-			const isSplat = this.stats.splats > 0 && this.stats.triangles === 0;
 			const fileName = this.activeBuffer
 				? this.activeFileName
-				: `${(this.activeAssetName || 'modelo').replace(/[\\/:*?"<>|]/g, ' ')}.${isSplat ? 'splat' : 'glb'}`;
+				: `${(this.activeAssetName || 'modelo').replace(/[\\/:*?"<>|]/g, ' ')}.${this.editorOwns ? 'studio3d' : isSplat ? 'splat' : 'glb'}`;
 			const now = Date.now();
 			const meta: SavedProjectMeta = {
 				id,
 				name: this.activeAssetName || 'Projeto sem nome',
-				kind: this.stats.splats > 0 && this.stats.triangles === 0 ? 'splat' : 'mesh',
+				kind: isSplat ? 'splat' : 'mesh',
 				origin: this.activeBuffer ? 'imported' : 'generated',
 				fileName,
 				byteSize: buffer.byteLength,
@@ -666,17 +590,12 @@ export class StudioState {
 		this.statusMessage = `Abrindo ${meta.name} da Biblioteca Local...`;
 		try {
 			const buffer = await this.storage.readProjectData(meta);
-			await this.engine.loadAsset({
-				name: meta.name,
-				kind: meta.kind,
-				buffer,
-				fileName: meta.fileName
-			});
-			this.activeAssetName = meta.name;
-			this.activeFileName = meta.fileName;
-			this.activeBuffer = buffer;
-			this.hasModel = true;
-			this.setMode(targetMode);
+			if (isProject(meta.fileName)) await this.openProject(meta.name, buffer, targetMode);
+			else {
+				await this.engine.loadAsset({ name: meta.name, kind: meta.kind, buffer, fileName: meta.fileName });
+				this.took(meta.name, meta.fileName, buffer);
+				this.setMode(targetMode);
+			}
 			this.libraryOpen = false;
 			this.statusMessage = `${meta.name} aberto em modo ${targetMode === 'edit' ? 'Editar' : 'Visualizar'}`;
 		} catch (err) {
@@ -713,13 +632,10 @@ export class StudioState {
 	async exportModel(format: ExportFormat): Promise<void> {
 		try {
 			this.statusMessage = `Exportando .${format}...`;
-			const blob = await this.engine.exportCurrent(format);
-			const url = URL.createObjectURL(blob);
-			const a = document.createElement('a');
-			a.href = url;
-			a.download = `${this.activeAssetName || 'modelo'}.${format}`;
-			a.click();
-			URL.revokeObjectURL(url);
+			if (this.editorOwns) {
+				const { scene, clips } = await this.editor.export();
+				this.download(await this.engine.exportCurrent(format, scene, clips), format);
+			} else this.download(await this.engine.exportCurrent(format), format);
 			this.statusMessage = `Exportado .${format} com sucesso`;
 		} catch (err) {
 			this.errorMessage = err instanceof Error ? err.message : String(err);
@@ -750,6 +666,7 @@ export class StudioState {
 		this.cancelGeneration();
 		this.unsubStats?.();
 		this.unsubStats = null;
+		this.editor.dispose();
 		this.engine.dispose();
 	}
 }

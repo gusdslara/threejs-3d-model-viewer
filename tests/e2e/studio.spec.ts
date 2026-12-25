@@ -8,7 +8,7 @@ async function runAction(page: Page, name: string) {
 }
 
 test.describe('3D Studio WebGPU — E2E', () => {
-	test('abre cena vazia, testa Novo, seletor de demo, Gerar por Texto, Rigging e Biblioteca', async ({ page }) => {
+	test('abre cena vazia, testa Novo, Gerar por Texto, Editor e Biblioteca', async ({ page }) => {
 		const pageErrors: string[] = [];
 		page.on('pageerror', (err) => pageErrors.push(err.message));
 
@@ -48,19 +48,15 @@ test.describe('3D Studio WebGPU — E2E', () => {
 		await runAction(page, 'Novo');
 		await expect(page.getByRole('heading', { name: 'Cena vazia' })).toBeVisible();
 
-		// Alterna para Editar -> cria primitiva Esfera -> Auto-Rigging
-		await page.getByRole('button', { name: 'Editar' }).click();
-		await page.getByRole('button', { name: 'Esfera' }).click();
+		// Editar uma cena vazia começa com um cubo
+		await page.getByRole('navigation').getByRole('button', { name: 'Editar' }).click();
+		await expect(page.getByLabel('Modo do editor')).toHaveValue('object');
 		await expect(page.locator('footer')).toContainText('tris');
-
-		await page.getByRole('button', { name: /Rigging/ }).click();
-		await page.getByRole('button', { name: /Criar Esqueleto/ }).click();
-		await expect(page.getByRole('button', { name: 'Heatmap Pesos' })).toBeVisible();
 
 		// Salva na Biblioteca Local e confere
 		await runAction(page, 'Salvar');
 		await runAction(page, 'Biblioteca');
-		await expect(page.getByText('Primitiva sphere.glb')).toBeVisible();
+		await expect(page.getByText('Nova cena.studio3d')).toBeVisible();
 		await page.getByRole('button', { name: 'Fechar Biblioteca' }).click();
 
 		expect(pageErrors).toEqual([]);

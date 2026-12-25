@@ -1,7 +1,5 @@
 export type WorkspaceMode = 'view' | 'edit' | 'generate';
 
-export type EditTool = 'transform' | 'sculpt' | 'boolean' | 'paint' | 'rig';
-
 export type AssetKind = 'mesh' | 'splat' | 'scene';
 
 export type ExportFormat = 'glb' | 'gltf' | 'obj' | 'stl' | 'ply' | 'spz' | 'splat';

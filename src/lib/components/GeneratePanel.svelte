@@ -89,6 +89,9 @@
 			{/each}
 		</div>
 		<p class="text-xs text-ink-muted">{outputs.find((o) => o.id === studio.output)?.hint}</p>
+		{#if studio.canAddToScene}
+			<label class="check-row"><input type="checkbox" bind:checked={studio.addToScene} />Somar à cena do editor (desmarcado, substitui)</label>
+		{/if}
 	</section>
 
 	{#if inputType === 'text'}

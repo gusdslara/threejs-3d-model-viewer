@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import {
 		Cpu,
@@ -13,7 +13,6 @@
 		PanelRight,
 		Redo2,
 		RefreshCw,
-		Rotate3d,
 		RotateCcw,
 		Save,
 		Sparkles,
@@ -23,7 +22,14 @@
 	} from '@lucide/svelte';
 	import { base } from '$app/paths';
 	import ActionMenu, { type StudioAction } from '$lib/components/ActionMenu.svelte';
-	import EditPanel from '$lib/components/EditPanel.svelte';
+	import EditorBar from '$lib/components/editor/EditorBar.svelte';
+	import EditorPanel from '$lib/components/editor/Panel.svelte';
+	import LastOperation from '$lib/components/editor/LastOperation.svelte';
+	import ModalBar from '$lib/components/editor/ModalBar.svelte';
+	import NodeEditor from '$lib/components/editor/NodeEditor.svelte';
+	import Timeline from '$lib/components/editor/Timeline.svelte';
+	import ToolShelf from '$lib/components/editor/ToolShelf.svelte';
+	import UvEditor from '$lib/components/editor/UvEditor.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import GeneratePanel from '$lib/components/GeneratePanel.svelte';
 	import LibraryDrawer from '$lib/components/LibraryDrawer.svelte';
@@ -41,9 +47,7 @@
 	let viewportEl: HTMLDivElement | undefined = $state();
 	let fileInputEl: HTMLInputElement | undefined = $state();
 	let isDragging = $state(false);
-	let isPointerPainting = $state(false);
-	/** Toque não tem Shift: este modo faz o arrasto pintar/esculpir em vez de girar. */
-	let brushMode = $state(false);
+	let importInputEl: HTMLInputElement | undefined = $state();
 	let generateInputType = $state<'image' | 'text'>('text');
 	let httpsUrl = $state<string | null>(null);
 	let panelSnap = $state<PanelSnap>(wide.current ? 'half' : 'collapsed');
@@ -55,11 +59,37 @@
 
 	const modeItems: { id: WorkspaceMode; label: string; panel: string; icon: typeof Eye }[] = [
 		{ id: 'view', label: 'Visualizar', panel: 'Cena e exportação', icon: Eye },
-		{ id: 'edit', label: 'Editar', panel: 'Ferramentas de edição', icon: Hammer },
+		{ id: 'edit', label: 'Editar', panel: 'Propriedades', icon: Hammer },
 		{ id: 'generate', label: 'Gerar IA', panel: 'Gerar com IA local', icon: Sparkles }
 	];
 	const panelTitle = $derived(modeItems.find((m) => m.id === studio.mode)?.panel ?? '');
-	const brushTool = $derived(studio.mode === 'edit' && (studio.editTool === 'sculpt' || studio.editTool === 'paint'));
+	const ed = studio.editor;
+	const editing = $derived(studio.mode === 'edit');
+	const dock = $derived(editing ? ed.dock : 'none');
+	const dockHeight = $derived(dock === 'timeline' ? '6.75rem' : wide.current ? '48%' : '58%');
+
+	// Avisos do editor somem sozinhos
+	$effect(() => {
+		if (!ed.message) return;
+		toast = ed.message;
+		ed.message = null;
+		clearTimeout(toastTimer);
+		toastTimer = setTimeout(() => (toast = null), 4500);
+	});
+	// Fora do desktop, um editor de baixo precisa do espaço do painel
+	let snapBeforeDock: typeof panelSnap | null = null;
+	$effect(() => {
+		const open = dock !== 'none' && !wide.current;
+		untrack(() => {
+			if (open) {
+				snapBeforeDock ??= panelSnap;
+				panelSnap = 'collapsed';
+			} else if (snapBeforeDock) {
+				panelSnap = snapBeforeDock;
+				snapBeforeDock = null;
+			}
+		});
+	});
 
 	const actions = $derived<StudioAction[]>([
 		{ id: 'new', label: 'Novo', title: 'Nova cena vazia', icon: FilePlus2, run: () => studio.newScene() },
@@ -91,12 +121,11 @@
 		}
 		const onKeyDown = (e: KeyboardEvent) => {
 			// Dentro de um campo de texto, Ctrl+Z pertence ao campo
-			if (e.target instanceof HTMLElement && e.target.matches('textarea, input[type="text"]')) return;
-			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
-				e.preventDefault();
-				if (e.shiftKey) void studio.redo();
-				else void studio.undo();
-			}
+			const el = e.target instanceof HTMLElement ? e.target : null;
+			if (studio.mode !== 'edit' || studio.libraryOpen || el?.matches('textarea, input, select') || document.querySelector(':popover-open')) return;
+			// Com foco num botão, Tab, Enter e espaço continuam sendo da página
+			if (el?.closest('button, a, summary') && ['Tab', 'Enter', ' '].includes(e.key) && !ed.modal) return;
+			if (ed.key(e)) e.preventDefault();
 		};
 		// O teclado virtual só encolhe o visualViewport (iOS e Android): seguimos ele para nada ficar coberto.
 		const vv = window.visualViewport;
@@ -203,26 +232,27 @@
 		}
 	}
 
-	// Fase de captura: o traço não chega ao canvas, então a câmera não gira junto.
+	// Fase de captura: o que o editor usa não chega ao canvas, então a câmera não gira junto.
 	function onViewportPointerDown(e: PointerEvent) {
-		if (!brushTool || e.button !== 0 || !(brushMode || e.shiftKey)) return;
+		if (!editing) return;
+		viewportEl?.focus({ preventScroll: true });
+		if (!ed.pointerDown(e)) return;
 		e.stopPropagation();
-		if (!e.isPrimary) return;
 		viewportEl?.setPointerCapture(e.pointerId);
-		isPointerPainting = true;
-		studio.beginInteractiveStroke();
-		studio.applyPointerEdit(e.clientX, e.clientY);
 	}
 
 	function onViewportPointerMove(e: PointerEvent) {
-		if (!isPointerPainting || !e.isPrimary) return;
-		studio.applyPointerEdit(e.clientX, e.clientY);
+		if (!editing) return;
+		// O mouse sobre a cena leva os atalhos para ela, como no Blender
+		if (e.pointerType === 'mouse' && document.activeElement instanceof HTMLButtonElement) document.activeElement.blur();
+		ed.pointerMove(e);
 	}
 
-	function onViewportPointerUp(e: PointerEvent) {
-		if (!isPointerPainting || !e.isPrimary) return;
-		isPointerPainting = false;
-		studio.commitInteractiveStroke();
+	function handleImport(event: Event) {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		input.value = '';
+		if (file) void studio.importIntoScene(file);
 	}
 </script>
 
@@ -275,10 +305,10 @@
 		</div>
 
 		{#if studio.mode === 'edit'}
-			<button type="button" onclick={() => void studio.undo()} disabled={!studio.canUndo} class="icon-btn" title="Desfazer (Ctrl+Z)" aria-label="Desfazer">
+			<button type="button" onclick={() => ed.undo()} disabled={!ed.canUndo} class="icon-btn" title="Desfazer (Ctrl+Z)" aria-label="Desfazer">
 				<Undo2 class="h-4 w-4" />
 			</button>
-			<button type="button" onclick={() => void studio.redo()} disabled={!studio.canRedo} class="icon-btn" title="Refazer (Ctrl+Shift+Z)" aria-label="Refazer">
+			<button type="button" onclick={() => ed.redo()} disabled={!ed.canRedo} class="icon-btn" title="Refazer (Ctrl+Shift+Z)" aria-label="Refazer">
 				<Redo2 class="h-4 w-4" />
 			</button>
 		{/if}
@@ -313,10 +343,11 @@
 		<input
 			bind:this={fileInputEl}
 			type="file"
-			accept=".glb,.gltf,.obj,.stl,.ply,.splat,.spz,.ksplat"
+			accept=".glb,.gltf,.obj,.stl,.ply,.splat,.spz,.ksplat,.studio3d"
 			class="hidden"
 			onchange={handleFilePick}
 		/>
+		<input bind:this={importInputEl} type="file" aria-label="Importar para a cena" accept=".glb,.gltf,.obj,.stl,.ply" class="hidden" onchange={handleImport} />
 	</header>
 
 	<!-- Modos: barra inferior no retrato, coluna na paisagem, dentro do cabeçalho no desktop -->
@@ -361,18 +392,42 @@
 			bind:this={viewportEl}
 			role="application"
 			aria-label="Cena 3D"
-			class="h-full w-full touch-none select-none"
+			tabindex="-1"
+			style:height={dock === 'none' ? '100%' : `calc(100% - ${dockHeight})`}
+			class="w-full touch-none outline-none select-none {editing && (ed.tool === 'box' || ed.tool === 'knife' || ed.tool === 'cursor') ? 'cursor-crosshair' : ''}"
 			onpointerdowncapture={onViewportPointerDown}
 			onpointermove={onViewportPointerMove}
-			onpointerup={onViewportPointerUp}
-			onpointercancel={onViewportPointerUp}
+			onpointerup={(e) => ed.pointerUp(e)}
+			onpointercancel={(e) => ed.pointerUp(e)}
+			oncontextmenu={(e) => editing && e.preventDefault()}
 		></div>
 
+		{#if editing}
+			{#if ed.box}
+				<div class="pointer-events-none fixed z-10 border border-accent bg-accent/15" style:left="{Math.min(ed.box.x0, ed.box.x1)}px" style:top="{Math.min(ed.box.y0, ed.box.y1)}px" style:width="{Math.abs(ed.box.x1 - ed.box.x0)}px" style:height="{Math.abs(ed.box.y1 - ed.box.y0)}px"></div>
+			{/if}
+			{#if ed.knife}
+				<svg class="pointer-events-none fixed inset-0 z-10 h-full w-full" aria-hidden="true"><line x1={ed.knife.x0} y1={ed.knife.y0} x2={ed.knife.x1} y2={ed.knife.y1} stroke="var(--color-accent)" stroke-width="2" /></svg>
+			{/if}
+			<div class="pointer-events-none absolute inset-x-0 top-0 flex flex-col items-start gap-1 p-1 wide:p-2" style:bottom={dock === 'none' ? '0' : dockHeight}>
+				<EditorBar {ed} wide={wide.current} onimport={() => importInputEl?.click()} />
+				<div class="flex min-h-0 w-full flex-1 items-start pb-13"><ToolShelf {ed} /></div>
+			</div>
+			<div class="pointer-events-none absolute inset-x-0 flex justify-center px-2" style:bottom={dock === 'none' ? '3.25rem' : `calc(${dockHeight} + 3.25rem)`}><ModalBar {ed} /></div>
+			<div class="pointer-events-none absolute left-14 wide:left-13" style:bottom={dock === 'none' ? '3.5rem' : `calc(${dockHeight} + 3.5rem)`}><LastOperation {ed} /></div>
+			{#if dock !== 'none'}
+				<div class="absolute inset-x-0 bottom-0 z-10" style:height={dockHeight}>
+					{#if dock === 'nodes'}<NodeEditor {ed} />{:else if dock === 'uv'}<UvEditor {ed} />{:else}<Timeline {ed} />{/if}
+				</div>
+			{/if}
+		{/if}
+
 		{#if studio.hasModel || wide.current}
-			<div class="absolute bottom-2 left-2 flex items-center rounded-lg border border-border bg-surface/90 wide:bottom-3 wide:left-3 wide:gap-1 wide:p-1">
-				<button type="button" onclick={() => studio.engine.resetCamera()} class="icon-btn" title="Resetar câmera" aria-label="Resetar câmera">
+			<div style:bottom={dock === 'none' ? null : `calc(${dockHeight} + 0.5rem)`} class="absolute bottom-2 left-2 flex items-center rounded-lg border border-border bg-surface/90 wide:bottom-3 wide:left-3 wide:gap-1 wide:p-1">
+				<button type="button" onclick={() => studio.resetCamera()} class="icon-btn" title="Resetar câmera" aria-label="Resetar câmera">
 					<RotateCcw class="h-4 w-4" />
 				</button>
+				{#if !editing}
 				<button
 					type="button"
 					onclick={() => studio.toggleWireframe()}
@@ -383,6 +438,7 @@
 				>
 					<Layers class="h-4 w-4" />
 				</button>
+				{/if}
 				<button
 					type="button"
 					onclick={() => studio.toggleGrid()}
@@ -415,7 +471,7 @@
 		{/if}
 
 		<!-- Avisos e cartões dividem a mesma coluna: um empurra o outro em vez de cobrir -->
-		<div class="pointer-events-none absolute inset-0 flex flex-col gap-2 p-2 wide:p-3">
+		<div class="pointer-events-none absolute inset-0 flex flex-col gap-2 p-2 wide:p-3 {editing ? 'pt-16 wide:pt-16' : ''}">
 			{#if httpsUrl}
 				<div class="pointer-events-auto mx-auto w-full max-w-lg shrink-0 rounded-lg border border-warn/60 bg-surface px-3 text-xs text-ink">
 					<p class="pt-2">Você abriu por HTTP, e nesse modo o navegador bloqueia a GPU e deixa a IA muito lenta.</p>
@@ -433,20 +489,6 @@
 			{#if toast}
 				<p aria-live="polite" class="mx-auto shrink-0 rounded-lg border border-border bg-surface px-3 py-2 text-xs text-ink">{toast}</p>
 			{/if}
-			{#if brushTool && studio.hasModel && !studio.isLoading}
-				<div class="pointer-events-auto mx-auto flex shrink-0 rounded-lg border border-border bg-surface/95" role="group" aria-label="Ação do arrasto na cena">
-					<button type="button" aria-pressed={!brushMode} onclick={() => (brushMode = false)} class="btn {brushMode ? 'border-transparent bg-transparent' : 'btn-on'}">
-						<Rotate3d class="h-4 w-4" />
-						Girar câmera
-					</button>
-					<button type="button" aria-pressed={brushMode} onclick={() => (brushMode = true)} class="btn {brushMode ? 'btn-on' : 'border-transparent bg-transparent'}">
-						<Hammer class="h-4 w-4" />
-						{studio.editTool === 'sculpt' ? 'Esculpir' : 'Pintar'}
-					</button>
-				</div>
-				<p class="mx-auto hidden text-[11px] text-ink-muted wide:block coarse:hidden">Atalho: Shift + arrastar</p>
-			{/if}
-
 			{#if studio.isLoading}
 				<div class="flex min-h-0 flex-1 overflow-y-auto" role="status">
 					<div class="pointer-events-auto m-auto w-full max-w-sm rounded-xl border border-border bg-surface p-3 wide:p-4">
@@ -470,11 +512,11 @@
 						{/if}
 					</div>
 				</div>
-			{:else if !studio.hasModel}
+			{:else if !studio.hasModel && !editing}
 				<div class="flex min-h-0 flex-1 overflow-y-auto">
 					<EmptyState
 						compact={!wide.current && (studio.mode !== 'view' || panelSnap !== 'collapsed')}
-						hint={studio.mode === 'edit' ? 'Crie uma primitiva no painel ou abra um arquivo.' : studio.mode === 'generate' ? 'O modelo gerado aparece aqui.' : 'Abra um demo no painel ou um arquivo.'}
+						hint={studio.mode === 'generate' ? 'O modelo gerado aparece aqui.' : 'Abra um demo no painel ou um arquivo.'}
 						onopenfile={() => fileInputEl?.click()}
 						ongenerate={() => selectMode('generate')}
 						ondemo={openDemo}
@@ -494,7 +536,7 @@
 		{#if studio.mode === 'view'}
 			<ViewPanel {studio} onexport={exportModel} ondemo={openDemo} />
 		{:else if studio.mode === 'edit'}
-			<EditPanel {studio} />
+			<EditorPanel {studio} onsave={() => void studio.downloadProject()} />
 		{:else}
 			<GeneratePanel {studio} bind:inputType={generateInputType} expanded={wide.current} onjob={(run, showsModel) => void runJob(run, showsModel)} />
 		{/if}

@@ -1,6 +1,8 @@
 import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
+	// A GPU dos testes é emulada na CPU: a primeira iluminação leva segundos
+	expect: { timeout: 20_000 },
 	testDir: 'tests/e2e',
 	timeout: 45_000,
 	use: {

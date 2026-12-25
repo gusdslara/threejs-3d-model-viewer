@@ -12,15 +12,18 @@ const headers = {
 };
 
 const server = Bun.serve({
-	hostname: '127.0.0.1',
+	hostname: process.env['HOST'] ?? '127.0.0.1',
 	port: Number(process.env['PORT'] ?? 4395),
 	async fetch(req) {
 		const path = normalize(decodeURIComponent(new URL(req.url).pathname));
 		const file = Bun.file(join(root, path === '/' ? 'index.html' : path));
 		const immutable = path.includes('/_app/immutable/');
 		if (await file.exists()) {
+			// O runtime da IA tem 26 MB: sem ETag ele seria baixado de novo a cada visita
+			const etag = `W/"${file.size}-${file.lastModified}"`;
+			if (req.headers.get('if-none-match') === etag) return new Response(null, { status: 304, headers: { ...headers, ETag: etag } });
 			return new Response(file, {
-				headers: { ...headers, 'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache' }
+				headers: { ...headers, ETag: etag, 'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache' }
 			});
 		}
 		if (req.headers.get('accept')?.includes('text/html')) {
