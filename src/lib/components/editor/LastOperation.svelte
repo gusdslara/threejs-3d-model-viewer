@@ -4,13 +4,14 @@
 	import ParamField from './ParamField.svelte';
 
 	let { ed }: { ed: EditorState } = $props();
-	let open = $state(true);
+	// Em tela pequena o cartão cobriria o modelo: começa fechado
+	let open = $state(matchMedia('(min-width: 1024px) and (min-height: 500.02px)').matches);
 </script>
 
-{#if ed.lastOp && !ed.modal}
+{#if ed.lastOp && !ed.modal && !ed.sketch}
 	<section aria-label="Ajustar última operação" class="pointer-events-auto w-64 max-w-full rounded-lg border border-border bg-surface/95">
 		<button type="button" aria-expanded={open} onclick={() => (open = !open)} class="flex min-h-8 w-full items-center justify-between px-2.5 text-xs font-medium text-ink coarse:min-h-11">
-			{ed.lastOp.label}
+			<span class="truncate">{ed.lastOp.label}</span>
 			<ChevronDown class="h-4 w-4 text-ink-muted {open ? '' : '-rotate-90'}" />
 		</button>
 		{#if open}

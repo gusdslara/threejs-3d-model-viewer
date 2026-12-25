@@ -311,6 +311,7 @@ export async function buildExport(view: EditorViewport, renderer: WebGPURenderer
 		n.scale.set(...o.scale);
 	};
 	for (const o of doc.objects) {
+		if (o.guide) continue;
 		const n = new THREE.Group();
 		place(n, o);
 		if (o.kind === 'light' && o.light) {
@@ -336,7 +337,7 @@ export async function buildExport(view: EditorViewport, renderer: WebGPURenderer
 		n.visible = o.visible;
 		nodes.set(o.id, n);
 	}
-	for (const o of doc.objects) ((o.parent && nodes.get(o.parent)) || scene).add(nodes.get(o.id)!);
+	for (const o of doc.objects) if (!o.guide) ((o.parent && nodes.get(o.parent)) || scene).add(nodes.get(o.id)!);
 	scene.updateMatrixWorld(true);
 
 	const baked = new Map<string, THREE.Material>();
@@ -395,7 +396,7 @@ function clip(doc: EditorDoc, nodes: Map<string, THREE.Object3D>, bones: Map<str
 	const poses = frames.map((f) => poseAt(doc, f));
 	const times = frames.map((f) => (f - doc.start) / doc.fps);
 	for (const t of doc.tracks) {
-		const o = doc.objects.find((x) => x.id === t.object);
+		const o = doc.objects.find((x) => x.id === t.object && !x.guide);
 		if (!o) continue;
 		const i = o.bones?.findIndex((b) => b.name === t.bone) ?? -1;
 		const target = t.bone === undefined ? nodes.get(o.id) : bones.get(o.id)?.[i];

@@ -20,12 +20,21 @@ Aba **Editar**, com os modos do Blender que fazem sentido no navegador. Os atalh
 
 | Área | O que há |
 | --- | --- |
+| Novo modelo | cubo, simétrico, bola para esculpir, boneco base, desenhar forma ou contornar uma imagem |
+| Imagem de guia | uma por vista (frente, lado, topo): escolher, soltar na cena ou colar; nunca é exportada |
+| Desenhar forma (D) | contorno por pontos ou à mão livre que vira sólido, peça torneada ou tubo, com espelho |
 | Objeto | hierarquia, luzes, câmera, cursor 3D, Boolean, modificadores não destrutivos |
 | Edição | vértice/aresta/face, extrudar, inset, bevel, corte em anel, faca, costuras e UV |
 | Escultura | pincéis com simetria, Remesh |
 | Pintura | cor de vértice, textura e pesos |
 | Material | nós ligados ao Principled BSDF; na exportação GLB viram texturas |
 | Esqueleto | ossos, pesos automáticos, pose, IK, keyframes e linha do tempo |
+
+Tudo funciona por toque, caneta, mouse e teclado: segurar o dedo é o botão direito, dois dedos desfazem, dois toques entram
+na edição, e com caneta em uso o dedo só gira a câmera. **?** mostra a lista completa e **F3** busca qualquer comando.
+
+O editor salva sozinho a cada poucos segundos; se a aba fechar, a tela inicial oferece "Continuar de onde parou". Trocar de
+cena com mudanças não salvas guarda a anterior na Biblioteca.
 
 O eixo **Y** aponta para cima, como no glTF (no Blender é o Z). O projeto completo é salvo em `.studio3d`.
 

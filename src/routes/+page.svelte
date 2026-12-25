@@ -2,6 +2,7 @@
 	import { onMount, untrack } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import {
+		CircleQuestionMark,
 		Cpu,
 		Download,
 		Eye,
@@ -22,22 +23,32 @@
 	} from '@lucide/svelte';
 	import { base } from '$app/paths';
 	import ActionMenu, { type StudioAction } from '$lib/components/ActionMenu.svelte';
+	import CommandSearch from '$lib/components/editor/CommandSearch.svelte';
+	import ContextMenu from '$lib/components/editor/ContextMenu.svelte';
 	import EditorBar from '$lib/components/editor/EditorBar.svelte';
 	import EditorPanel from '$lib/components/editor/Panel.svelte';
+	import GuideCard from '$lib/components/editor/GuideCard.svelte';
+	import HelpDialog from '$lib/components/editor/HelpDialog.svelte';
+	import type { EditorUi } from '$lib/components/editor/menus';
 	import LastOperation from '$lib/components/editor/LastOperation.svelte';
 	import ModalBar from '$lib/components/editor/ModalBar.svelte';
 	import NodeEditor from '$lib/components/editor/NodeEditor.svelte';
+	import SketchBar from '$lib/components/editor/SketchBar.svelte';
+	import SketchOverlay from '$lib/components/editor/SketchOverlay.svelte';
 	import Timeline from '$lib/components/editor/Timeline.svelte';
 	import ToolShelf from '$lib/components/editor/ToolShelf.svelte';
 	import UvEditor from '$lib/components/editor/UvEditor.svelte';
+	import ViewPad from '$lib/components/editor/ViewPad.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import GeneratePanel from '$lib/components/GeneratePanel.svelte';
 	import LibraryDrawer from '$lib/components/LibraryDrawer.svelte';
+	import NewModelDialog from '$lib/components/NewModelDialog.svelte';
 	import ViewPanel from '$lib/components/ViewPanel.svelte';
 	import WorkspacePanel, { type PanelSnap } from '$lib/components/WorkspacePanel.svelte';
 	import { tierLabel } from '$lib/core/domain/capabilities';
 	import type { ExportFormat, WorkspaceMode } from '$lib/core/domain/mode';
 	import type { SavedProjectMeta } from '$lib/core/domain/project';
+	import type { StartKind } from '$lib/state/editor.svelte';
 	import { StudioState } from '$lib/state/studio.svelte';
 
 	const studio = new StudioState();
@@ -48,6 +59,9 @@
 	let fileInputEl: HTMLInputElement | undefined = $state();
 	let isDragging = $state(false);
 	let importInputEl: HTMLInputElement | undefined = $state();
+	let guideInputEl: HTMLInputElement | undefined = $state();
+	let sheet = $state<'new' | 'search' | 'help' | null>(null);
+	let guideOpen = $state(false);
 	let generateInputType = $state<'image' | 'text'>('text');
 	let httpsUrl = $state<string | null>(null);
 	let panelSnap = $state<PanelSnap>(wide.current ? 'half' : 'collapsed');
@@ -66,7 +80,21 @@
 	const ed = studio.editor;
 	const editing = $derived(studio.mode === 'edit');
 	const dock = $derived(editing ? ed.dock : 'none');
+	/** Desenhando em tela pequena, a barra do desenho toma o lugar dos controles de baixo. */
+	const sketching = $derived(editing && !wide.current && dock === 'none' && ed.sketch !== null);
 	const dockHeight = $derived(dock === 'timeline' ? '6.75rem' : wide.current ? '48%' : '58%');
+
+	const ui: EditorUi = {
+		importModel: () => importInputEl?.click(),
+		guide: () => (guideOpen = true),
+		search: () => (sheet = 'search'),
+		help: () => (sheet = 'help')
+	};
+
+	$effect(() => {
+		void ed.doc;
+		untrack(() => studio.scheduleAutosave());
+	});
 
 	// Avisos do editor somem sozinhos
 	$effect(() => {
@@ -92,7 +120,7 @@
 	});
 
 	const actions = $derived<StudioAction[]>([
-		{ id: 'new', label: 'Novo', title: 'Nova cena vazia', icon: FilePlus2, run: () => studio.newScene() },
+		{ id: 'new', label: 'Novo', title: 'Novo modelo', icon: FilePlus2, run: () => (sheet = 'new') },
 		{ id: 'open', label: 'Abrir', title: 'Abrir arquivo local', icon: Upload, run: () => fileInputEl?.click() },
 		{
 			id: 'save',
@@ -100,7 +128,7 @@
 			title: 'Salvar na Biblioteca Local (OPFS/IndexedDB)',
 			icon: Save,
 			disabled: !studio.hasModel,
-			run: () => void withToast(studio.saveCurrentToLibrary())
+			run: () => void withToast(studio.saveCurrentToLibrary().then(() => undefined))
 		},
 		{ id: 'library', label: 'Biblioteca', title: 'Biblioteca Local', icon: FolderOpen, run: () => (studio.libraryOpen = true) },
 		{
@@ -111,7 +139,8 @@
 			primary: true,
 			disabled: !studio.hasModel,
 			run: () => exportModel('glb')
-		}
+		},
+		...(editing && !wide.current ? [{ id: 'help', label: 'Gestos e atalhos', title: 'Gestos e atalhos', icon: CircleQuestionMark, run: ui.help }] : [])
 	]);
 
 	onMount(() => {
@@ -122,11 +151,27 @@
 		const onKeyDown = (e: KeyboardEvent) => {
 			// Dentro de um campo de texto, Ctrl+Z pertence ao campo
 			const el = e.target instanceof HTMLElement ? e.target : null;
-			if (studio.mode !== 'edit' || studio.libraryOpen || el?.matches('textarea, input, select') || document.querySelector(':popover-open')) return;
+			if (studio.mode !== 'edit' || studio.libraryOpen || el?.matches('textarea, input, select') || document.querySelector(':popover-open, dialog[open]')) return;
+			if (e.key === 'F3' || e.key === '?') {
+				e.preventDefault();
+				return e.key === 'F3' ? ui.search() : ui.help();
+			}
 			// Com foco num botão, Tab, Enter e espaço continuam sendo da página
 			if (el?.closest('button, a, summary') && ['Tab', 'Enter', ' '].includes(e.key) && !ed.modal) return;
 			if (ed.key(e)) e.preventDefault();
 		};
+		// Colar: imagem do sistema vira guia; sem imagem, cola os objetos copiados
+		const onPaste = (e: ClipboardEvent) => {
+			const el = e.target instanceof HTMLElement ? e.target : null;
+			if (studio.mode !== 'edit' || el?.matches('textarea, input, select') || document.querySelector('dialog[open]')) return;
+			const image = [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith('image/'));
+			if (image) void addGuide(image);
+			else if (ed.mode === 'object') ed.paste();
+		};
+		// Trocar de aplicativo no celular pode fechar a aba sem aviso
+		const onHide = () => document.hidden && void studio.autosave();
+		window.addEventListener('paste', onPaste);
+		document.addEventListener('visibilitychange', onHide);
 		// O teclado virtual só encolhe o visualViewport (iOS e Android): seguimos ele para nada ficar coberto.
 		const vv = window.visualViewport;
 		const onVisualViewport = () => {
@@ -144,12 +189,43 @@
 		vv?.addEventListener('scroll', onVisualViewport);
 		return () => {
 			window.removeEventListener('keydown', onKeyDown);
+			window.removeEventListener('paste', onPaste);
+			document.removeEventListener('visibilitychange', onHide);
 			vv?.removeEventListener('resize', onVisualViewport);
 			vv?.removeEventListener('scroll', onVisualViewport);
 			clearTimeout(toastTimer);
 			studio.destroy();
 		};
 	});
+
+	/** Só fecha a própria janela: a ação escolhida pode já ter aberto outra. */
+	function closeSheet(which: typeof sheet) {
+		if (sheet === which) sheet = null;
+		// O foco voltaria ao botão de origem, e aí Tab e espaço não chegariam ao editor
+		if (editing) viewportEl?.focus({ preventScroll: true });
+	}
+
+	async function startNew(kind: StartKind) {
+		// O seletor de arquivo só abre dentro do toque
+		if (kind === 'guide') return guideInputEl?.click();
+		if (!(await studio.newModel(kind))) return;
+		panelSnap = wide.current ? 'half' : 'collapsed';
+		viewportEl?.focus({ preventScroll: true });
+	}
+
+	/** Novo modelo sobre uma imagem: guia de frente e lápis na mão. */
+	async function startOnImage(event: Event) {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		input.value = '';
+		if (!file || !(await studio.newModel('guide'))) return;
+		if (!wide.current) panelSnap = 'collapsed';
+		if (await ed.addGuide(file, file.name, 'front')) ed.drawFrom('front');
+	}
+
+	async function addGuide(file: File) {
+		if (await ed.addGuide(file, file.name, ed.side ?? 'front')) guideOpen = true;
+	}
 
 	/** Mostra por alguns segundos o resultado de uma ação que não muda a cena. */
 	async function withToast(task: Promise<void>) {
@@ -222,7 +298,8 @@
 		isDragging = false;
 		const file = event.dataTransfer?.files?.[0];
 		if (!file) return;
-		if (file.type.startsWith('image/')) {
+		if (file.type.startsWith('image/') && editing) void addGuide(file);
+		else if (file.type.startsWith('image/')) {
 			studio.setMode('generate');
 			panelSnap = 'half';
 			generateInputType = 'image';
@@ -233,10 +310,21 @@
 	}
 
 	// Fase de captura: o que o editor usa não chega ao canvas, então a câmera não gira junto.
+	let held: PointerEvent | null = null;
 	function onViewportPointerDown(e: PointerEvent) {
-		if (!editing) return;
+		if (!editing || !e.isTrusted) return;
 		viewportEl?.focus({ preventScroll: true });
-		if (!ed.pointerDown(e)) return;
+		const used = ed.pointerDown(e);
+		if (!used) {
+			// Segundo dedo: a câmera precisa saber também do primeiro, que o editor tinha segurado
+			if (!e.isPrimary && held && !ed.modal) {
+				const { pointerId, pointerType, clientX, clientY } = held;
+				viewportEl?.querySelector('canvas')?.dispatchEvent(new PointerEvent('pointerdown', { pointerId, pointerType, clientX, clientY, isPrimary: true, bubbles: true }));
+			}
+			held = null;
+			return;
+		}
+		held = e.pointerType === 'touch' ? e : null;
 		e.stopPropagation();
 		viewportEl?.setPointerCapture(e.pointerId);
 	}
@@ -348,6 +436,7 @@
 			onchange={handleFilePick}
 		/>
 		<input bind:this={importInputEl} type="file" aria-label="Importar para a cena" accept=".glb,.gltf,.obj,.stl,.ply" class="hidden" onchange={handleImport} />
+		<input bind:this={guideInputEl} type="file" aria-label="Novo modelo sobre uma imagem" accept="image/*" class="hidden" onchange={startOnImage} />
 	</header>
 
 	<!-- Modos: barra inferior no retrato, coluna na paisagem, dentro do cabeçalho no desktop -->
@@ -394,7 +483,7 @@
 			aria-label="Cena 3D"
 			tabindex="-1"
 			style:height={dock === 'none' ? '100%' : `calc(100% - ${dockHeight})`}
-			class="w-full touch-none outline-none select-none {editing && (ed.tool === 'box' || ed.tool === 'knife' || ed.tool === 'cursor') ? 'cursor-crosshair' : ''}"
+			class="w-full touch-none outline-none select-none {editing && (ed.tool === 'box' || ed.tool === 'knife' || ed.tool === 'cursor' || ed.tool === 'draw') ? 'cursor-crosshair' : ''}"
 			onpointerdowncapture={onViewportPointerDown}
 			onpointermove={onViewportPointerMove}
 			onpointerup={(e) => ed.pointerUp(e)}
@@ -403,6 +492,8 @@
 		></div>
 
 		{#if editing}
+			{#if ed.sketch}<SketchOverlay {ed} />{/if}
+			<ContextMenu {ed} {ui} />
 			{#if ed.box}
 				<div class="pointer-events-none fixed z-10 border border-accent bg-accent/15" style:left="{Math.min(ed.box.x0, ed.box.x1)}px" style:top="{Math.min(ed.box.y0, ed.box.y1)}px" style:width="{Math.abs(ed.box.x1 - ed.box.x0)}px" style:height="{Math.abs(ed.box.y1 - ed.box.y0)}px"></div>
 			{/if}
@@ -410,11 +501,16 @@
 				<svg class="pointer-events-none fixed inset-0 z-10 h-full w-full" aria-hidden="true"><line x1={ed.knife.x0} y1={ed.knife.y0} x2={ed.knife.x1} y2={ed.knife.y1} stroke="var(--color-accent)" stroke-width="2" /></svg>
 			{/if}
 			<div class="pointer-events-none absolute inset-x-0 top-0 flex flex-col items-start gap-1 p-1 wide:p-2" style:bottom={dock === 'none' ? '0' : dockHeight}>
-				<EditorBar {ed} wide={wide.current} onimport={() => importInputEl?.click()} />
-				<div class="flex min-h-0 w-full flex-1 items-start pb-13"><ToolShelf {ed} /></div>
+				<EditorBar {ed} wide={wide.current} {ui} />
+				<div class="flex min-h-0 w-full flex-1 items-start gap-1 pb-13">
+					<ToolShelf {ed} />
+					<span class="flex-1"></span>
+					{#if guideOpen}<GuideCard {ed} onclose={() => (guideOpen = false)} />{/if}
+					<ViewPad {ed} {guideOpen} onguide={() => (guideOpen = !guideOpen)} />
+				</div>
 			</div>
-			<div class="pointer-events-none absolute inset-x-0 flex justify-center px-2" style:bottom={dock === 'none' ? '3.25rem' : `calc(${dockHeight} + 3.25rem)`}><ModalBar {ed} /></div>
-			<div class="pointer-events-none absolute left-14 wide:left-13" style:bottom={dock === 'none' ? '3.5rem' : `calc(${dockHeight} + 3.5rem)`}><LastOperation {ed} /></div>
+			<div class="pointer-events-none absolute inset-x-0 flex justify-center px-2" style:bottom={sketching ? '0.5rem' : dock === 'none' ? '3.25rem' : `calc(${dockHeight} + 3.25rem)`}><ModalBar {ed} /><SketchBar {ed} /></div>
+			<div class="pointer-events-none absolute left-14 wide:left-13" style:bottom={dock === 'none' ? '3.5rem' : `calc(${dockHeight} + 3.5rem)`}>{#if wide.current || !guideOpen}<LastOperation {ed} />{/if}</div>
 			{#if dock !== 'none'}
 				<div class="absolute inset-x-0 bottom-0 z-10" style:height={dockHeight}>
 					{#if dock === 'nodes'}<NodeEditor {ed} />{:else if dock === 'uv'}<UvEditor {ed} />{:else}<Timeline {ed} />{/if}
@@ -422,7 +518,7 @@
 			{/if}
 		{/if}
 
-		{#if studio.hasModel || wide.current}
+		{#if (studio.hasModel || wide.current) && !sketching}
 			<div style:bottom={dock === 'none' ? null : `calc(${dockHeight} + 0.5rem)`} class="absolute bottom-2 left-2 flex items-center rounded-lg border border-border bg-surface/90 wide:bottom-3 wide:left-3 wide:gap-1 wide:p-1">
 				<button type="button" onclick={() => studio.resetCamera()} class="icon-btn" title="Resetar câmera" aria-label="Resetar câmera">
 					<RotateCcw class="h-4 w-4" />
@@ -462,7 +558,7 @@
 			</div>
 		{/if}
 
-		{#if !wide.current}
+		{#if !wide.current && !sketching}
 			{@render statusBar()}
 		{/if}
 
@@ -517,6 +613,9 @@
 					<EmptyState
 						compact={!wide.current && (studio.mode !== 'view' || panelSnap !== 'collapsed')}
 						hint={studio.mode === 'generate' ? 'O modelo gerado aparece aqui.' : 'Abra um demo no painel ou um arquivo.'}
+						recovery={studio.recovery}
+						onnew={() => (sheet = 'new')}
+						onresume={() => { revealScene(); void studio.resumeRecovery(); }}
 						onopenfile={() => fileInputEl?.click()}
 						ongenerate={() => selectMode('generate')}
 						ondemo={openDemo}
@@ -527,7 +626,7 @@
 
 		{#if isDragging}
 			<div class="pointer-events-none absolute inset-3 flex items-center justify-center rounded-xl border-2 border-dashed border-accent bg-accent/10">
-				<p class="text-sm font-medium text-ink">Solte arquivo 3D (.glb/.obj/.stl/.ply/.splat/.spz) ou imagem</p>
+				<p class="text-sm font-medium text-ink">{editing ? 'Solte uma imagem para usar de guia, ou um' : 'Solte'} arquivo 3D (.glb/.obj/.stl/.ply/.splat/.spz) ou imagem</p>
 			</div>
 		{/if}
 	</main>
@@ -546,6 +645,14 @@
 		{@render statusBar()}
 	{/if}
 </div>
+
+{#if sheet === 'new'}
+	<NewModelDialog keeping={studio.unsaved ? studio.activeAssetName : null} onpick={(kind) => void startNew(kind)} ongenerate={() => selectMode('generate')} onclose={() => closeSheet('new')} />
+{:else if sheet === 'search'}
+	<CommandSearch {ed} {ui} onclose={() => closeSheet('search')} />
+{:else if sheet === 'help'}
+	<HelpDialog onclose={() => closeSheet('help')} />
+{/if}
 
 {#if studio.libraryOpen}
 	<LibraryDrawer {studio} onopen={openProject} />

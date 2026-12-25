@@ -1,17 +1,17 @@
 <script lang="ts">
-	import { Box, Circle, Dot, Eye, Globe, Menu, Minus, Plus, Square, Sun } from '@lucide/svelte';
+	import { Box, Circle, Dot, Eye, Globe, Menu, Minus, Plus, Search, Square, Sun } from '@lucide/svelte';
 	import type { Shading } from '$lib/adapters/editor/viewport';
 	import { MODE_LABELS, type EditorState } from '$lib/state/editor.svelte';
 	import type { EditorMode } from '$lib/adapters/editor/viewport';
-	import { addMenu, boneMenu, meshMenus, objectMenu, selectMenu, viewMenu } from './menus';
+	import { addMenu, boneMenu, meshMenus, objectMenu, selectMenu, viewMenu, type EditorUi } from './menus';
 	import PopMenu, { type MenuSection } from './PopMenu.svelte';
 
-	let { ed, wide, onimport }: { ed: EditorState; wide: boolean; onimport: () => void } = $props();
+	let { ed, wide, ui }: { ed: EditorState; wide: boolean; ui: EditorUi } = $props();
 
 	let width = $state(0);
 	const editingMesh = $derived(ed.mode === 'edit' && ed.object?.kind === 'mesh');
 	// Na edição de malha são muitos menus: sem largura para todos, vão para um só
-	const roomy = $derived(wide && (width === 0 || width >= (editingMesh ? 840 : 560)));
+	const roomy = $derived(wide && (width === 0 || width >= (editingMesh ? 950 : 600)));
 
 	const shadings: { id: Shading; label: string; icon: typeof Box }[] = [
 		{ id: 'wireframe', label: 'Aramado', icon: Globe },
@@ -49,10 +49,11 @@
 		</div>
 	{/if}
 	{#if roomy}
-		{#if canAdd}<PopMenu label="Adicionar" sections={addMenu(ed, onimport)} class="btn border-transparent bg-transparent" />{/if}
+		{#if canAdd}<PopMenu label="Adicionar" sections={addMenu(ed, ui)} class="btn border-transparent bg-transparent" />{/if}
 		{#each menus as m (m.label)}<PopMenu label={m.label} sections={m.sections} class="btn border-transparent bg-transparent px-2" />{/each}
 		<span class="flex-1"></span>
-		<PopMenu label="Vista" sections={viewMenu(ed)} class="btn border-transparent bg-transparent" />
+		<button type="button" aria-label="Buscar comando" title="Buscar comando (F3)" onclick={ui.search} class="icon-btn"><Search class="h-4 w-4" /></button>
+		<PopMenu label="Vista" sections={viewMenu(ed, ui)} class="btn border-transparent bg-transparent" />
 		<div class="flex shrink-0" role="group" aria-label="Sombreado">
 			{#each shadings as s (s.id)}
 				<button type="button" aria-label={s.label} title="{s.label} (Z alterna)" aria-pressed={ed.shading === s.id} onclick={() => ed.setShading(s.id)} class="icon-btn {ed.shading === s.id ? 'bg-accent/20 text-accent' : ''}">
@@ -63,9 +64,9 @@
 	{:else}
 		<span class="flex-1"></span>
 		{#if canAdd}
-			<PopMenu label="Adicionar" sections={addMenu(ed, onimport)} class="icon-btn"><Plus class="h-5 w-5" /></PopMenu>
+			<PopMenu label="Adicionar" sections={addMenu(ed, ui)} class="icon-btn"><Plus class="h-5 w-5" /></PopMenu>
 		{/if}
-		<PopMenu label="Ações e vista" sections={[...menus.flatMap((m) => m.sections.map((s, i) => ({ ...s, title: s.title ?? (i === 0 ? m.label : undefined) }))), shadingMenu, ...viewMenu(ed)]} class="icon-btn">
+		<PopMenu label="Ações e vista" sections={[viewMenu(ed, ui)[0]!, ...menus.flatMap((m) => m.sections.map((s, i) => ({ ...s, title: s.title ?? (i === 0 ? m.label : undefined) }))), shadingMenu, ...viewMenu(ed, ui).slice(1)]} class="icon-btn">
 			<Menu class="h-5 w-5" />
 		</PopMenu>
 	{/if}

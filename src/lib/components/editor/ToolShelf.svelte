@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { ArrowUpFromLine, Axis3d, Brush, Copy, Crosshair, FlipHorizontal2, Magnet, Minimize2, MousePointer2, Move3d, Rotate3d, Rows3, Scale3d, Slice, Spline, SquareDashed, SquareRoundCorner, Trash2, Contrast, Target } from '@lucide/svelte';
+	import { ArrowUpFromLine, Axis3d, Brush, Copy, Crosshair, FlipHorizontal2, Magnet, Minimize2, MousePointer2, Move3d, PenTool, Rotate3d, Rows3, Scale3d, Slice, Spline, SquareDashed, SquareRoundCorner, SquareStack, Trash2, Contrast, Target } from '@lucide/svelte';
 	import type { EditorState, Tool } from '$lib/state/editor.svelte';
 
 	let { ed }: { ed: EditorState } = $props();
@@ -24,6 +24,7 @@
 		];
 		return [
 			tool('select', 'Selecionar (W)', MousePointer2),
+			...(ed.mode === 'object' || mesh ? [{ label: 'Somar à seleção (Shift)', icon: SquareStack, on: ed.multi, run: () => (ed.multi = !ed.multi) }, tool('draw', 'Desenhar forma (D)', PenTool)] : []),
 			...(ed.mode === 'object' || mesh ? [tool('box', 'Seleção em caixa (B)', SquareDashed)] : []),
 			tool('move', 'Mover (G)', Move3d),
 			tool('rotate', 'Girar (R)', Rotate3d),

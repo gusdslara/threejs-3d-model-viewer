@@ -82,6 +82,16 @@ describe('documento', () => {
 	});
 });
 
+test('guia sobrevive ao salvar e abrir', async () => {
+	const im = createImage('foto', 2);
+	const guide = { image: im.id, aspect: 0.75, size: 2, opacity: 0.6, depth: 'back', locked: true, alignedOnly: true } as const;
+	const doc: EditorDoc = { ...emptyDoc(), images: [im], objects: [createObject('empty', 'Guia frente', { guide })] };
+	const bytes = await saveDoc(doc);
+	const back = await loadDoc(bytes.buffer);
+	expect(back.objects[0]!.guide).toEqual(guide);
+	expect(back.images[0]!.data).toEqual(im.data);
+});
+
 describe('animação', () => {
 	test('interpola, segura as pontas e respeita degrau', () => {
 		const keys = [{ frame: 1, value: [0, 0, 0] as [number, number, number], ease: 'linear' as const }, { frame: 11, value: [10, 0, 0] as [number, number, number], ease: 'constant' as const }, { frame: 21, value: [20, 0, 0] as [number, number, number], ease: 'linear' as const }];
