@@ -1,0 +1,22 @@
+{
+  "type": "compose",
+  "name": "3d-studio",
+  "compose_file": "docker-compose.vps.yml",
+  "sync": {
+    "clean": false
+  },
+  "services": [
+    "web"
+  ],
+  "healthcheck": {
+    "cmd": "docker exec 3d-studio-web bun -e \"const r = await fetch('http://127.0.0.1:8080/'); process.exit(r.ok ? 0 : 1)\"",
+    "retries": 30,
+    "interval": 2
+  },
+  "domains": [
+    {
+      "domain": "3d.gustavolara.pro",
+      "proxy": "3d-studio-web:8080"
+    }
+  ]
+}

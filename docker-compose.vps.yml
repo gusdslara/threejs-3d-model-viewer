@@ -1,0 +1,21 @@
+services:
+  web:
+    build: .
+    image: 3d-studio-web
+    container_name: 3d-studio-web
+    restart: unless-stopped
+    mem_limit: 256m
+    networks: [caddy]
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const r = await fetch('http://127.0.0.1:8080/'); process.exit(r.ok ? 0 : 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+networks:
+  caddy:
+    name: caddy-net
+    external: true
