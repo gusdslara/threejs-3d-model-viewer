@@ -26,6 +26,21 @@ function closestOnTriangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3): Vec3 {
 	return add(a, add(mul(ab, vb * s), mul(ac, vc * s)));
 }
 
+/** Junta os pares de triângulos de surfaceNets de volta em quads. */
+export function addSurfaceQuads(m: PolyMesh, indices: Uint32Array, smooth: boolean): void {
+	for (let i = 0; i + 5 < indices.length; i += 6) {
+		const q = Array.from(indices.subarray(i, i + 6));
+		const extra = q.slice(3).find((v) => !q.slice(0, 3).includes(v));
+		if (extra === undefined) continue;
+		const second = q.slice(3);
+		const k = second.indexOf(extra);
+		const before = second[(k + 2) % 3]!;
+		const v = q.slice(0, 3);
+		v.splice(v.indexOf(before) + 1, 0, extra);
+		m.addFace(v, { smooth });
+	}
+}
+
 /** Refaz a malha em quads de tamanho uniforme, a partir da distância até a superfície. */
 export function voxelRemesh(src: PolyMesh, resolution: number, smooth: boolean): PolyMesh {
 	const { min, max } = src.bounds();
@@ -89,17 +104,6 @@ export function voxelRemesh(src: PolyMesh, resolution: number, smooth: boolean):
 			for (let k = 0; k < 3; k++) m.color!.push(v < 0 ? 1 : src.color![v * 3 + k]!);
 		}
 	}
-	// surfaceNets devolve cada quad como dois triângulos seguidos
-	for (let i = 0; i + 5 < iso.indices.length; i += 6) {
-		const q = Array.from(iso.indices.subarray(i, i + 6));
-		const extra = q.slice(3).find((v) => !q.slice(0, 3).includes(v));
-		if (extra === undefined) continue;
-		const second = q.slice(3);
-		const k = second.indexOf(extra);
-		const before = second[(k + 2) % 3]!;
-		const v = q.slice(0, 3);
-		v.splice(v.indexOf(before) + 1, 0, extra);
-		m.addFace(v, { smooth });
-	}
+	addSurfaceQuads(m, iso.indices, smooth);
 	return m;
 }

@@ -1,20 +1,10 @@
 <script lang="ts" module>
-	export interface MenuItem {
-		label: string;
-		key?: string;
-		disabled?: boolean;
-		checked?: boolean;
-		run: () => void;
-	}
-	export interface MenuSection {
-		title?: string;
-		items: MenuItem[];
-	}
+	export type { MenuItem, MenuSection } from './MenuList.svelte';
 </script>
 
 <script lang="ts">
-	import { Check } from '@lucide/svelte';
 	import type { Snippet } from 'svelte';
+	import MenuList, { type MenuSection } from './MenuList.svelte';
 
 	interface Props {
 		label: string;
@@ -70,25 +60,6 @@
 	class="fixed inset-auto m-0 w-64 max-w-[calc(100vw-12px)] overflow-y-auto overscroll-contain rounded-lg border border-border bg-surface p-1 text-ink shadow-xl"
 >
 	{#if open}
-		{#each sections as s, i (i)}
-			{#if s.title}<p class="px-2.5 pt-2 pb-1 text-[11px] font-semibold text-ink-muted">{s.title}</p>{:else if i > 0}<hr class="my-1 border-border-subtle" />{/if}
-			{#each s.items as item (item.label)}
-				<button
-					type="button"
-					role={item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}
-					aria-checked={item.checked}
-					disabled={item.disabled}
-					onclick={() => {
-						pop?.hidePopover();
-						item.run();
-					}}
-					class="flex min-h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-xs hover:bg-surface-raised focus-visible:bg-surface-raised active:bg-surface-raised disabled:opacity-40 coarse:min-h-11 coarse:text-sm"
-				>
-					{#if item.checked !== undefined}<Check class="h-3.5 w-3.5 shrink-0 text-accent {item.checked ? '' : 'invisible'}" />{/if}
-					<span class="min-w-0 flex-1">{item.label}</span>
-					{#if item.key}<kbd class="font-mono text-[11px] text-ink-muted coarse:hidden">{item.key}</kbd>{/if}
-				</button>
-			{/each}
-		{/each}
+		<MenuList {sections} onpick={() => pop?.hidePopover()} />
 	{/if}
 </div>

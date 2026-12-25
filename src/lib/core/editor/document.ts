@@ -32,6 +32,23 @@ export interface LightData {
 	size: number;
 }
 
+export type GuideDepth = 'back' | 'normal' | 'front';
+
+/** Imagem de guia: aparece só ao editar, nunca na exportação nem no render. */
+export interface GuideData {
+	image: string;
+	/** Largura dividida pela altura. */
+	aspect: number;
+	/** Altura em unidades da cena, antes da escala do objeto. */
+	size: number;
+	opacity: number;
+	depth: GuideDepth;
+	/** Travada: toques na cena passam por ela. */
+	locked: boolean;
+	/** Só aparece olhando de frente para ela. */
+	alignedOnly: boolean;
+}
+
 export interface EdObject extends Transform {
 	id: string;
 	name: string;
@@ -45,6 +62,7 @@ export interface EdObject extends Transform {
 	armature?: string;
 	light?: LightData;
 	fov?: number;
+	guide?: GuideData;
 	bones?: EdBone[];
 	pose?: Record<string, Transform>;
 }

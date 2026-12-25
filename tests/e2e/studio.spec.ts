@@ -44,8 +44,10 @@ test.describe('3D Studio WebGPU — E2E', () => {
 		await expect(page.getByRole('status')).toBeHidden();
 		await expect(page.getByRole('heading', { name: 'Cena vazia' })).toBeVisible();
 
-		// Testa botão Novo (zera a cena)
+		// Novo pergunta por onde começar; fechar não mexe em nada
 		await runAction(page, 'Novo');
+		await expect(page.getByRole('dialog', { name: 'Novo modelo' })).toBeVisible();
+		await page.keyboard.press('Escape');
 		await expect(page.getByRole('heading', { name: 'Cena vazia' })).toBeVisible();
 
 		// Editar uma cena vazia começa com um cubo
@@ -56,7 +58,7 @@ test.describe('3D Studio WebGPU — E2E', () => {
 		// Salva na Biblioteca Local e confere
 		await runAction(page, 'Salvar');
 		await runAction(page, 'Biblioteca');
-		await expect(page.getByText('Nova cena.studio3d')).toBeVisible();
+		await expect(page.getByText('Novo modelo.studio3d')).toBeVisible();
 		await page.getByRole('button', { name: 'Fechar Biblioteca' }).click();
 
 		expect(pageErrors).toEqual([]);

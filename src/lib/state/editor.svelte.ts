@@ -5,22 +5,26 @@ import { buildExport, importScene } from '$lib/adapters/editor/scene-io';
 import { editKeys, insertKey, poseAt } from '$lib/core/editor/animation';
 import {
 	createImage, createMaterial, createObject, descendants, DocHistory, emptyDoc, findObject, IDENTITY, newId, patchObject, removeObjects, uniqueName,
-	type AnimProp, type EdBone, type EditorDoc, type EdObject, type ImageDoc, type LightType, type MaterialDoc, type ObjectKind, type Transform
+	type AnimProp, type EdBone, type EditorDoc, type EdObject, type GuideData, type ImageDoc, type LightType, type MaterialDoc, type ObjectKind, type Transform
 } from '$lib/core/editor/document';
 import { canRun, defaultParams, findOperator, MESH_OPERATORS } from '$lib/core/editor/operators';
+import { MultiTap } from '$lib/core/editor/multi-tap';
 import { loadDoc, saveDoc } from '$lib/core/editor/serialize';
 import { createNode, defaultGraph, imageFor, setNodeValue, type PropValue, type ShaderGraph } from '$lib/core/editor/shader-graph';
 import * as ops from '$lib/core/mesh/edit-ops';
 import { applyModifier, createModifier, mirrorName, type Modifier, type ModifierKind, type ParamSpec, type ParamValue } from '$lib/core/mesh/modifiers';
 import { PolyMesh, type EdgeKey, type Vec3 } from '$lib/core/mesh/poly-mesh';
+import { createMannequin } from '$lib/core/mesh/mannequin';
 import { createPrimitive, MESH_PRIMITIVES, type MeshPrimitive } from '$lib/core/mesh/primitives';
 import { paintTexture, paintVerts, paintWeights, SCULPT_BRUSHES, SculptStroke, type PaintBlend, type SculptKind } from '$lib/core/mesh/sculpt';
 import * as pick from '$lib/core/mesh/selection';
 import type { SelectMode, Selection } from '$lib/core/mesh/selection';
 import { autoWeights, presetBones, type RigPreset } from '$lib/core/mesh/skinning';
+import { curvePath, extrudeOutline, facingSide, fromPlane, latheProfile, planeOf, simplifyPath, toPlane, tubePath, type SketchKind, type SketchPlane, type Vec2, type ViewSide } from '$lib/core/mesh/sketch';
 import { smartProject } from '$lib/core/mesh/uv';
 
-export type Tool = 'select' | 'box' | 'move' | 'rotate' | 'scale' | 'knife' | 'cursor';
+export type Tool = 'select' | 'box' | 'move' | 'rotate' | 'scale' | 'knife' | 'cursor' | 'draw';
+export type StartKind = 'cube' | 'sculpt' | 'symmetric' | 'draw' | 'guide' | 'mannequin' | 'empty';
 export type PaintChannel = 'color' | 'roughness' | 'metallic' | 'emission' | 'bump';
 export type Dock = 'none' | 'nodes' | 'uv' | 'timeline';
 
@@ -47,10 +51,26 @@ export interface ModalState {
 	typed: string;
 }
 
+export interface SketchState {
+	plane: SketchPlane;
+	side: ViewSide;
+	points: Vec2[];
+	past: Vec2[][];
+}
+
+export const SIDE_LABELS: Record<ViewSide, string> = { front: 'Frente', back: 'Trás', right: 'Direita', left: 'Esquerda', top: 'Topo', bottom: 'Baixo' };
+const SIDES: Record<ViewSide, { dir: Vec3; rot: Vec3 }> = {
+	front: { dir: [0, 0, 1], rot: [0, 0, 0] }, back: { dir: [0, 0, -1], rot: [0, Math.PI, 0] },
+	right: { dir: [1, 0, 0], rot: [0, Math.PI / 2, 0] }, left: { dir: [-1, 0, 0], rot: [0, -Math.PI / 2, 0] },
+	top: { dir: [0, 1, 0], rot: [-Math.PI / 2, 0, 0] }, bottom: { dir: [0, -1, 0], rot: [Math.PI / 2, 0, 0] }
+};
+
 export const MODE_LABELS: Record<EditorMode, string> = {
 	object: 'Objeto', edit: 'Edição', sculpt: 'Escultura', vertex: 'Pintar vértices', texture: 'Pintar textura', weight: 'Pintar pesos', pose: 'Pose'
 };
 
+/** O que enquadrar numa cena vazia. */
+const BLANK = new THREE.Box3(new THREE.Vector3(-0.8, 0, -0.8), new THREE.Vector3(0.8, 1.6, 0.8));
 const BRUSH_MODES: readonly EditorMode[] = ['sculpt', 'vertex', 'texture', 'weight'];
 const rgb = (hex: string): Vec3 => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)) as Vec3;
 const linear = (hex: string): Vec3 => new THREE.Color(hex).toArray() as Vec3;
@@ -81,6 +101,22 @@ export class EditorState {
 	lastOp = $state.raw<LastOp | null>(null);
 	box = $state.raw<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
 	knife = $state.raw<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+	/** Toques somam à seleção, como segurar Shift. */
+	multi = $state(false);
+	sketch = $state.raw<SketchState | null>(null);
+	sketchKind = $state<SketchKind>('solid');
+	/** Desenhar metade e espelhar a outra. */
+	sketchMirror = $state(false);
+	/** Traço à mão livre em andamento. */
+	sketchDraft = $state.raw<Vec2[] | null>(null);
+	/** Muda quando a câmera mexe: quem desenha por cima da cena se reposiciona. */
+	viewTick = $state(0);
+	/** Lado de onde se olha, ou null com a vista inclinada. */
+	side = $state<ViewSide | null>(null);
+	/** Um dedo (ou o botão esquerdo) desliza a vista em vez de girar. */
+	viewLock = $state(false);
+	/** Onde abrir o menu de contexto. */
+	context = $state.raw<{ x: number; y: number } | null>(null);
 	dock = $state<Dock>('none');
 	message = $state<string | null>(null);
 	canUndo = $state(false);
@@ -116,8 +152,14 @@ export class EditorState {
 		before: Snapshot; id: string; mesh: PolyMesh; sculpt?: SculptStroke; image?: ImageDoc; last: { x: number; y: number }; anchor?: Vec3; prev?: Vec3; size?: { world: number; local: number }; invert: boolean; smooth: boolean; dirty: boolean;
 	} | null = null;
 	private playTimer = 0;
-	private clipboard: EdObject[] = [];
+	private clipboard = $state.raw<EdObject[]>([]);
 	private on = false;
+	private readonly taps = new MultiTap();
+	private autoOrtho = false;
+	private penSeen = false;
+	private lastClick = { x: 0, y: 0, at: 0 };
+	private holdTimer: ReturnType<typeof setTimeout> | undefined;
+	private sketchDrag: { index: number | null; path: Vec2[] } | null = null;
 
 	readonly object = $derived(findObject(this.doc, this.active));
 	readonly isBrush = $derived(BRUSH_MODES.includes(this.mode));
@@ -160,6 +202,7 @@ export class EditorState {
 		});
 		g.addEventListener('mouseUp', () => this.finishSession(true));
 		g.addEventListener('change', () => host.refresh());
+		host.controls.addEventListener('change', () => this.on && this.cameraMoved());
 		return view;
 	}
 
@@ -169,7 +212,9 @@ export class EditorState {
 		// Como no Blender: o botão do meio gira a câmera
 		this.host!.controls.mouseButtons.MIDDLE = THREE.MOUSE.ROTATE;
 		this.overlays = true;
+		this.applyLock();
 		this.sync();
+		this.cameraMoved();
 		if (this.wantsHome) this.home();
 		this.wantsHome = false;
 	}
@@ -179,8 +224,13 @@ export class EditorState {
 		this.cancelModal();
 		this.stop();
 		this.setMode('object');
+		this.set('tool', 'select');
+		this.context = null;
+		if (this.autoOrtho) this.leaveOrtho();
 		this.on = false;
 		this.host!.controls.mouseButtons.MIDDLE = THREE.MOUSE.DOLLY;
+		this.host!.controls.mouseButtons.LEFT = THREE.MOUSE.ROTATE;
+		this.host!.controls.touches.ONE = THREE.TOUCH.ROTATE;
 		this.view?.idle();
 	}
 
@@ -205,18 +255,49 @@ export class EditorState {
 	/** Cena nova do Blender: um cubo pronto para editar. */
 	startWithCube(): void {
 		this.reset();
-		const cube = createObject('mesh', 'Cubo', { mesh: createPrimitive('cube', 1, 1), pos: [0, 0.5, 0] });
+		const cube = createObject('mesh', 'Cubo', { mesh: createPrimitive('cube', 1, 1), pos: [0, 1, 0] });
 		this.doc = { ...emptyDoc(), objects: [cube] };
 		this.selected = new Set([cube.id]);
 		this.active = cube.id;
 		this.wantsHome = true;
 	}
 
+	/** Pontos de partida do botão Novo modelo. */
+	startWith(kind: StartKind): void {
+		if (kind === 'cube') return this.startWithCube();
+		this.reset();
+		this.shading = 'solid';
+		this.wantsHome = true;
+		if (kind === 'sculpt') {
+			const ball = createModifier('remesh', 'r');
+			ball.params.resolution = 56;
+			const clay = applyModifier(createPrimitive('uvsphere', 1, 32), ball);
+			// O Remesh deixa degraus rasos: de volta à esfera exata
+			for (let v = 0; v < clay.vertCount; v++) clay.setVert(v, new THREE.Vector3(...clay.getVert(v)).normalize().toArray() as Vec3);
+			this.insert(createObject('mesh', 'Escultura', { mesh: clay, pos: [0, 1, 0] }));
+			this.mode = 'sculpt';
+			this.brushOn = true;
+		} else if (kind === 'mannequin') {
+			this.insert(createObject('mesh', 'Boneco', { mesh: createMannequin(2) }));
+		} else if (kind === 'symmetric') {
+			const mesh = createPrimitive('cube', 1, 1);
+			ops.bisect(mesh, pick.emptySelection(), { point: [0, 0, 0], normal: [1, 0, 0], clearInner: true, clearOuter: false, fill: false });
+			const smooth = createModifier('subsurf', newId('mod'));
+			for (const f of mesh.faces) f.smooth = true;
+			this.insert(createObject('mesh', 'Modelo', { mesh, pos: [0, 1, 0], modifiers: [createModifier('mirror', newId('mod')), smooth] }));
+			this.mode = 'edit';
+			this.selectMode = 'face';
+		}
+		this.flags();
+	}
+
 	private wantsHome = false;
 
 	/** Enquadra a cena inteira num ângulo de três quartos. */
 	home(): void {
-		this.view?.lookFrom([0.62, 0.42, 0.9], this.view.boxOf(this.doc.objects.map((o) => o.id)));
+		const ids = this.doc.objects.filter((o) => !o.guide).map((o) => o.id);
+		const box = this.view?.boxOf(ids.length ? ids : this.doc.objects.map((o) => o.id));
+		this.view?.lookFrom([0.62, 0.42, 0.9], box?.isEmpty() ? BLANK : box!);
 	}
 
 	/** Acrescenta um modelo à cena atual. */
@@ -235,6 +316,13 @@ export class EditorState {
 		this.session = null;
 		this.modal = null;
 		this.lastOp = null;
+		this.sketch = this.sketchDraft = this.context = null;
+		this.tool = 'select';
+		this.cursor = [0, 0, 0];
+		this.dock = 'none';
+		this.sketchKind = 'solid';
+		this.sketchMirror = false;
+		this.multi = false;
 		this.doc = emptyDoc();
 		this.selected = new Set();
 		this.active = null;
@@ -371,6 +459,7 @@ export class EditorState {
 	}
 
 	undo(): void {
+		if (this.sketch?.past.length) return this.undoPoint();
 		this.step(this.history.undo(this.snapshot()), 'Desfeito');
 	}
 
@@ -434,13 +523,13 @@ export class EditorState {
 	}
 
 	selectAll(on: boolean): void {
-		if (this.mode === 'object') this.select(on ? this.doc.objects.filter((o) => o.visible).map((o) => o.id) : [], on ? this.active : null);
+		if (this.mode === 'object') this.select(on ? this.doc.objects.filter((o) => o.visible && !o.guide?.locked).map((o) => o.id) : [], on ? this.active : null);
 		else if (this.mode === 'edit' && this.object?.mesh) this.setSel(on ? pick.selectAll(this.object.mesh) : pick.emptySelection());
 	}
 
 	selectMore(kind: 'invert' | 'grow' | 'shrink' | 'linked' | 'loop' | 'ring' | 'boundary' | 'sharp'): void {
 		const m = this.object?.mesh;
-		if (this.mode === 'object' && kind === 'invert') return this.select(this.doc.objects.filter((o) => !this.selected.has(o.id)).map((o) => o.id));
+		if (this.mode === 'object' && kind === 'invert') return this.select(this.doc.objects.filter((o) => !this.selected.has(o.id) && !o.guide?.locked).map((o) => o.id));
 		if (this.mode !== 'edit' || !m) return;
 		const s = this.sel;
 		const edges = m.topology().edges;
@@ -458,7 +547,12 @@ export class EditorState {
 				return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < Math.cos(Math.PI / 6);
 			}).map(([k]) => k))
 		};
-		this.setSel(table[kind]());
+		const next = table[kind]();
+		const count = (x: Selection): number => x.verts.size + x.edges.size + x.faces.size;
+		if (kind === 'boundary' && !count(next)) this.message = 'A malha não tem bordas abertas.';
+		else if (kind === 'sharp' && !count(next)) this.message = 'A malha não tem arestas vivas.';
+		else if (count(next) === count(s) && kind !== 'invert') this.message = 'Nada mais para selecionar.';
+		this.setSel(next);
 	}
 
 	// ---------------------------------------------------------------- Operadores de malha
@@ -491,7 +585,17 @@ export class EditorState {
 			this.setMesh(mesh);
 			this.sel = sel;
 		});
+		if (ok) this.explain(op.label, op.menu, id, o.mesh);
 		if (ok && op.thenMove) this.beginModal('move', true, op.id === 'extrude');
+	}
+
+	/** Resultados que não aparecem na cena ganham um aviso, para o botão não parecer quebrado. */
+	private explain(label: string, menu: string, id: string, before: PolyMesh): void {
+		const now = this.object!.mesh!;
+		if (id.startsWith('seam')) this.message = now.seams.size ? now.seams.size + ' arestas com costura.' : 'Nenhuma costura na malha.';
+		else if (menu === 'UV') this.message = label + ': pronto. Veja no Editor de UV.';
+		else if (now.faces.length === before.faces.length && now.pos.length === before.pos.length && now.wires.length === before.wires.length && now.pos.every((x, i) => x === before.pos[i])
+			&& now.faces.every((f, i) => f.smooth === before.faces[i]!.smooth && f.v.every((v, k) => v === before.faces[i]!.v[k]))) this.message = label + ': nada para mudar aqui.';
 	}
 
 	separate(by: 'selection' | 'loose' | 'material'): void {
@@ -541,8 +645,21 @@ export class EditorState {
 		});
 	}
 
+	addMannequin(): void {
+		this.record('Adicionar Boneco', () => this.insert(createObject('mesh', uniqueName(this.doc, 'Boneco'), { mesh: createMannequin(2), pos: [...this.cursor] })));
+	}
+
+	/** Prepara a prancheta: vista de frente, pronta para contornar. */
+	drawFrom(side: ViewSide): void {
+		const guide = this.guides.find((o) => this.guideSide(o) === side);
+		this.lookFrom(side, guide ? this.view!.boxOf([guide.id]) : this.doc.objects.length ? null : BLANK);
+		this.set('tool', 'draw');
+	}
+
 	private insert(o: EdObject): void {
 		this.mode = 'object';
+		this.sketch = null;
+		if (this.tool === 'draw') this.tool = 'select';
 		this.doc = { ...this.doc, objects: [...this.doc.objects, o] };
 		this.selected = new Set([o.id]);
 		this.active = o.id;
@@ -576,7 +693,7 @@ export class EditorState {
 		if (this.mode === 'edit' && this.object?.kind === 'armature') return this.deleteBone();
 		if (this.mode !== 'object' || !this.selected.size) return;
 		this.record('Apagar', () => {
-			this.doc = removeObjects(this.doc, this.selected);
+			this.doc = dropGuideImages(this.doc, removeObjects(this.doc, this.selected));
 			this.selected = new Set();
 			this.active = null;
 		});
@@ -586,6 +703,10 @@ export class EditorState {
 		if (!this.selected.size) return;
 		const ok = this.record('Duplicar', () => this.pasteAll(this.doc.objects.filter((o) => this.selected.has(o.id))));
 		if (ok) this.beginModal('move', true);
+	}
+
+	get canPaste(): boolean {
+		return this.clipboard.length > 0;
 	}
 
 	copy(): void {
@@ -657,6 +778,7 @@ export class EditorState {
 			this.message = 'Selecione os filhos e, por último, o pai.';
 			return;
 		}
+		if (clear && !ids.some((id) => findObject(this.doc, id)?.parent)) return this.need('O que está selecionado não tem pai.');
 		this.record(clear ? 'Soltar do pai' : 'Definir pai', () => {
 			for (const id of ids) {
 				if (!clear && descendants(this.doc, id).has(this.active!)) throw new Error('Um filho não pode ser pai do próprio pai.');
@@ -876,22 +998,297 @@ export class EditorState {
 		if (id) this.coalesce('nome' + id, 'Renomear material', () => (this.doc = { ...this.doc, materials: this.doc.materials.map((m) => (m.id === id ? { ...m, name } : m)) }));
 	}
 
-	async addImage(file: Blob, name: string): Promise<string | null> {
+	private async readImage(file: Blob, name: string, limit: number): Promise<ImageDoc | null> {
 		try {
 			const bmp = await createImageBitmap(file);
-			const k = Math.min(1, 2048 / Math.max(bmp.width, bmp.height));
+			const k = Math.min(1, limit / Math.max(bmp.width, bmp.height));
 			const canvas = document.createElement('canvas');
 			canvas.width = Math.round(bmp.width * k);
 			canvas.height = Math.round(bmp.height * k);
 			const ctx = canvas.getContext('2d')!;
 			ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
-			const im: ImageDoc = { id: newId('img'), name, width: canvas.width, height: canvas.height, data: ctx.getImageData(0, 0, canvas.width, canvas.height).data as Uint8ClampedArray<ArrayBuffer>, srgb: true };
-			this.record('Abrir imagem', () => (this.doc = { ...this.doc, images: [...this.doc.images, im] }));
-			return im.id;
+			bmp.close();
+			return { id: newId('img'), name, width: canvas.width, height: canvas.height, data: ctx.getImageData(0, 0, canvas.width, canvas.height).data as Uint8ClampedArray<ArrayBuffer>, srgb: true };
 		} catch {
-			this.message = 'Não foi possível abrir essa imagem.';
+			this.message = 'Não foi possível abrir essa imagem. Use JPG, PNG ou WebP.';
 			return null;
 		}
+	}
+
+	async addImage(file: Blob, name: string): Promise<string | null> {
+		const im = await this.readImage(file, name, 2048);
+		if (im) this.record('Abrir imagem', () => (this.doc = { ...this.doc, images: [...this.doc.images, im] }));
+		return im?.id ?? null;
+	}
+
+	// ---------------------------------------------------------------- Imagens de guia
+
+	readonly guides = $derived(this.doc.objects.filter((o) => o.guide));
+
+	/** Lado de onde uma guia é vista de frente. */
+	guideSide(o: EdObject): ViewSide | null {
+		return facingSide(new THREE.Vector3(0, 0, 1).transformDirection(objectMatrix(this.doc, o)).toArray() as Vec3);
+	}
+
+	/** Põe a imagem de pé no lado escolhido e olha para ela. Se já houver uma guia ali, troca a imagem. */
+	async addGuide(file: Blob, name: string, side: ViewSide): Promise<boolean> {
+		const im = await this.readImage(file, name, 1400);
+		if (!im) return false;
+		const aspect = im.width / im.height;
+		const old = this.guides.find((o) => this.guideSide(o) === side);
+		const flat = side === 'top' || side === 'bottom';
+		this.record(old ? 'Trocar guia' : 'Imagem de guia', () => {
+			const images = [...this.doc.images, im];
+			if (old) {
+				this.doc = dropGuideImages(this.doc, patchObject({ ...this.doc, images }, old.id, { guide: { ...old.guide!, image: im.id, aspect } }));
+				return;
+			}
+			const box = this.view?.boxOf(this.doc.objects.filter((o) => o.mesh && o.visible).map((o) => o.id));
+			const other = this.guides[0]?.guide;
+			const span = box && !box.isEmpty() ? box.getSize(new THREE.Vector3()) : null;
+			// As vistas precisam combinar: mesma altura de frente e de lado, mesma largura de cima
+			const size = Math.max(flat ? (other ? other.size * other.aspect : (span?.x ?? 2)) / aspect : (other?.size ?? span?.y ?? 2), 0.05);
+			const base = box && span ? box.min.y : 0;
+			const o = createObject('empty', uniqueName(this.doc, 'Guia ' + SIDE_LABELS[side].toLowerCase()), {
+				pos: [0, flat ? 0 : base + size / 2, 0], rot: [...SIDES[side].rot],
+				guide: { image: im.id, aspect, size, opacity: 0.6, depth: 'back', locked: true, alignedOnly: true }
+			});
+			this.doc = { ...this.doc, images, objects: [...this.doc.objects, o] };
+		});
+		this.overlays = true;
+		this.wantsHome = false;
+		this.showGuide(this.guides.find((o) => this.guideSide(o) === side)?.id ?? null);
+		return true;
+	}
+
+	/** Vai para a vista da guia e a enquadra. */
+	showGuide(id: string | null): void {
+		const o = findObject(this.doc, id);
+		const side = o && this.guideSide(o);
+		if (!o || !this.view) return;
+		if (!o.visible) this.patch(o.id, { visible: true }, 'Visibilidade');
+		if (side) this.lookFrom(side, this.view.boxOf([o.id]));
+	}
+
+	patchGuide(id: string, patch: Partial<GuideData>): void {
+		const g = findObject(this.doc, id)?.guide;
+		if (g) this.patch(id, { guide: { ...g, ...patch } }, 'Guia');
+	}
+
+	removeGuide(id: string): void {
+		this.record('Remover guia', () => {
+			this.doc = dropGuideImages(this.doc, removeObjects(this.doc, new Set([id])));
+			this.selected = new Set([...this.selected].filter((x) => x !== id));
+			if (this.active === id) this.active = null;
+		});
+	}
+
+	// ---------------------------------------------------------------- Desenhar forma
+
+	/** O espelho vale nas vistas em que a largura do desenho é o eixo X. */
+	get canMirrorSketch(): boolean {
+		return this.sketch !== null && !['left', 'right'].includes(this.sketch.side) && this.mode === 'object';
+	}
+
+	private startSketch(): void {
+		if (this.mode !== 'object' && this.mode !== 'edit') this.setMode('object');
+		if (this.mode === 'edit' && !this.object?.mesh) this.setMode('object');
+		if (!this.side) this.lookFrom('front');
+		const side = this.side ?? 'front';
+		this.sketch = { plane: planeOf(side, [...this.cursor]), side, points: [], past: [] };
+	}
+
+	private sketchAt(x: number, y: number): Vec2 | null {
+		const { plane } = this.sketch!;
+		const n = new THREE.Vector3(...plane.n);
+		const hit = this.view!.ray(x, y).intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(n, new THREE.Vector3(...plane.origin)), new THREE.Vector3());
+		if (!hit) return null;
+		const q = toPlane(plane, hit.toArray() as Vec3);
+		if (this.snap) return [Math.round(q[0] * 4) / 4, Math.round(q[1] * 4) / 4];
+		// Perto da linha do meio, encosta nela: a peça fecha sem furo
+		const axis = this.sketchKind === 'lathe' || (this.sketchMirror && this.canMirrorSketch);
+		if (axis && Math.abs(this.sketchScreen([0, q[1]]).x - x) < 10) q[0] = 0;
+		return q;
+	}
+
+	/** Posição na janela de um ponto do desenho. */
+	sketchScreen(p: Vec2): { x: number; y: number } {
+		void this.viewTick;
+		return this.view!.screen(new THREE.Vector3(...fromPlane(this.sketch!.plane, p)));
+	}
+
+	private nearPoint(x: number, y: number, reach: number): number {
+		return this.sketch!.points.findIndex((p) => {
+			const q = this.sketchScreen(p);
+			return Math.hypot(q.x - x, q.y - y) < reach;
+		});
+	}
+
+	private setPoints(points: Vec2[]): void {
+		const s = this.sketch!;
+		this.sketch = { ...s, points, past: [...s.past, s.points] };
+	}
+
+	undoPoint(): void {
+		const s = this.sketch;
+		if (s?.past.length) this.sketch = { ...s, points: s.past.at(-1)!, past: s.past.slice(0, -1) };
+	}
+
+	private sketchDown(touch: boolean): boolean {
+		const at = this.sketchAt(this.pointer.x, this.pointer.y);
+		if (!at) return false;
+		const near = this.nearPoint(this.pointer.x, this.pointer.y, touch ? 24 : 10);
+		this.sketchDrag = { index: near >= 0 ? near : null, path: [at] };
+		return true;
+	}
+
+	private sketchMove(): void {
+		const d = this.sketchDrag;
+		const at = this.sketchAt(this.pointer.x, this.pointer.y);
+		if (!d || !at || !this.press?.moved) return;
+		d.path.push(at);
+		if (d.index === null) this.sketchDraft = [...d.path];
+		else {
+			const s = this.sketch!;
+			// O primeiro movimento guarda o antes; os outros só atualizam
+			if (d.path.length === 2) this.setPoints(s.points);
+			this.sketch = { ...this.sketch!, points: s.points.map((p, i) => (i === d.index ? at : p)) };
+		}
+	}
+
+	private sketchUp(moved: boolean, touch: boolean): void {
+		const d = this.sketchDrag!;
+		const s = this.sketch!;
+		this.sketchDrag = null;
+		this.sketchDraft = null;
+		if (d.index !== null) {
+			if (!moved && d.index === 0 && s.points.length > 2) this.finishSketch(true);
+			return;
+		}
+		if (!moved) return this.setPoints([...s.points, d.path[0]!]);
+		const [a, b] = [this.sketchScreen(d.path[0]!), this.sketchScreen(d.path.at(-1)!)];
+		// Tolerância de poucos pixels, na escala em que se está vendo
+		const line = simplifyPath(d.path, this.view!.brushSize('', fromPlane(s.plane, d.path[0]!), 3).world);
+		const first = s.points.length ? this.sketchScreen(s.points[0]!) : a;
+		const closes = Math.hypot(first.x - b.x, first.y - b.y) < (touch ? 28 : 14) && s.points.length + line.length > 3;
+		this.setPoints([...s.points, ...(closes ? line.slice(0, -1) : line)]);
+		if (closes) this.finishSketch(true);
+	}
+
+	/** Transforma o desenho em malha; os parâmetros continuam ajustáveis no painel da última operação. */
+	finishSketch(closed = false): void {
+		const s = this.sketch;
+		if (!s) return;
+		const kind = this.sketchKind;
+		const need = kind === 'solid' ? 3 : 2;
+		if (s.points.length < need) {
+			this.message = 'Marque pelo menos ' + need + ' pontos.';
+			return;
+		}
+		const inEdit = this.mode === 'edit' && Boolean(this.object?.mesh);
+		const mirror = this.sketchMirror && this.canMirrorSketch && kind !== 'lathe';
+		let base = s.points;
+		if (mirror) {
+			const sign = base.reduce((sum, p) => sum + p[0], 0) < 0 ? -1 : 1;
+			base = base.map((p) => (p[0] * sign < 0 ? [0, p[1]] : p));
+		}
+		const reach = Math.max(...[0, 1].map((k) => Math.max(...base.map((p) => p[k]!)) - Math.min(...base.map((p) => p[k]!))), 0.01);
+		const nice = (x: number): number => Number(x.toPrecision(2));
+		const number = (key: string, label: string, min: number, max: number, step: number, def: number): ParamSpec => ({ key, label, type: 'number', default: def, min, max, step });
+		const curve = number('curve', 'Arredondar (1 = reto)', 1, 8, 1, 1);
+		const specs: ParamSpec[] = kind === 'solid'
+			? [number('thickness', 'Espessura', 0, 20, 0.02, nice(reach * 0.25)), curve]
+			: kind === 'lathe'
+				? [number('segments', 'Lados', 3, 128, 1, 32), curve, { key: 'caps', label: 'Tampas', type: 'select', default: 'both', options: [{ value: 'both', label: 'As duas' }, { value: 'bottom', label: 'Só embaixo' }, { value: 'none', label: 'Nenhuma' }] }]
+				: [number('radius', 'Raio', 0.002, 5, 0.01, nice(reach * 0.05)), number('sides', 'Lados', 3, 48, 1, 12), number('curve', 'Arredondar (1 = reto)', 1, 8, 1, 3)];
+		const label = { solid: 'Forma', lathe: 'Peça torneada', tube: 'Tubo' }[kind];
+		const ok = this.perform('Desenhar: ' + label, specs, Object.fromEntries(specs.map((x) => [x.key, x.default])), (p) => {
+			const plane = inEdit ? s.plane : planeOf(s.side);
+			const path = curvePath(base, Number(p.curve), closed || kind === 'solid').map((q): Vec2 => (mirror && Math.sign(q[0]) * Math.sign(base.reduce((sum, b) => sum + b[0], 0)) < 0 ? [0, q[1]] : q));
+			const mesh = kind === 'solid' ? extrudeOutline(path, plane, Number(p.thickness)) : kind === 'lathe' ? latheProfile(path, plane, Number(p.segments), closed, p.caps as 'both') : tubePath(path, plane, Number(p.radius), Number(p.sides), closed);
+			if (inEdit) {
+				const o = this.object!;
+				const next = o.mesh!.clone();
+				const start = next.faces.length;
+				next.append(transformMesh(mesh, objectMatrix(this.doc, o).invert()));
+				this.setMesh(next);
+				this.sel = pick.selectFaces(next, next.faces.map((_, i) => i).slice(start));
+				return;
+			}
+			this.insert(createObject('mesh', uniqueName(this.doc, label), { mesh, pos: [...s.plane.origin], modifiers: mirror ? [createModifier('mirror', newId('mod'))] : [] }));
+		});
+		if (!ok) return;
+		this.sketch = null;
+		this.tool = 'select';
+		this.sync();
+	}
+
+	// ---------------------------------------------------------------- Atalhos de modelagem
+
+	readonly hasMirror = $derived(Boolean(this.object?.modifiers.some((m) => m.kind === 'mirror')));
+	readonly hasSubsurf = $derived(Boolean(this.object?.modifiers.some((m) => m.kind === 'subsurf')));
+
+	/** Liga: corta no meio e espelha, para modelar só um lado. Desliga: junta as duas metades. */
+	toggleSymmetry(): void {
+		const o = this.object;
+		if (!o?.mesh) return this.need('Selecione uma malha antes.');
+		const mod = o.modifiers.find((m) => m.kind === 'mirror');
+		if (mod) return this.applyModifierNow(mod.id);
+		this.record('Simetria', () => {
+			const mesh = o.mesh!.clone();
+			if (mesh.bounds().min[0] < -1e-5) ops.bisect(mesh, pick.emptySelection(), { point: [0, 0, 0], normal: [1, 0, 0], clearInner: true, clearOuter: false, fill: false });
+			if (!mesh.faces.length) throw new Error('A malha está toda do lado -X da origem. Use Objeto › Origem › No centro da malha antes.');
+			this.sel = pick.emptySelection();
+			this.doc = patchObject(this.doc, o.id, { mesh, modifiers: [createModifier('mirror', newId('mod')), ...o.modifiers] });
+		});
+	}
+
+	/** Liga ou tira a superfície de subdivisão. */
+	toggleSubsurf(): void {
+		const o = this.object;
+		if (!o?.mesh) return this.need('Selecione uma malha antes.');
+		const mods = o.modifiers.filter((m) => m.kind !== 'subsurf');
+		this.record(mods.length < o.modifiers.length ? 'Tirar suavização' : 'Suavizar', () => {
+			if (mods.length < o.modifiers.length) {
+				this.doc = patchObject(this.doc, o.id, { modifiers: mods });
+				return;
+			}
+			const mesh = o.mesh!.clone();
+			for (const f of mesh.faces) f.smooth = true;
+			this.doc = patchObject(this.doc, o.id, { mesh, modifiers: [...o.modifiers, createModifier('subsurf', newId('mod'))] });
+		});
+	}
+
+	need(text: string): void {
+		this.message = text;
+	}
+
+	/** Tamanho real do objeto ativo, com modificadores e escala. */
+	dimensions(): Vec3 | null {
+		const o = this.object;
+		if (!o?.mesh?.vertCount || !this.view) return null;
+		const { min, max } = this.view.evaluated(this.doc, o, this.frame).bounds();
+		return [0, 1, 2].map((k) => Math.abs((max[k]! - min[k]!) * o.scale[k]!)) as Vec3;
+	}
+
+	setDimension(axis: number, value: number): void {
+		const now = this.dimensions()?.[axis];
+		if (now && value > 0) this.setTransform('scale', axis, (this.object!.scale[axis]! * value) / now);
+	}
+
+	/** Encosta a base do que está selecionado no chão. */
+	dropToFloor(): void {
+		if (!this.selected.size) return this.need('Selecione um objeto antes.');
+		this.record('Colocar no chão', () => {
+			for (const id of this.selected) {
+				const o = findObject(this.doc, id);
+				const box = this.view!.boxOf([id]);
+				if (!o || box.isEmpty() || (o.parent && this.selected.has(o.parent))) continue;
+				const world = new THREE.Matrix4().makeTranslation(0, -box.min.y, 0).multiply(objectMatrix(this.doc, o));
+				const p = findObject(this.doc, o.parent);
+				this.doc = patchObject(this.doc, id, { pos: decompose(p ? objectMatrix(this.doc, p).invert().multiply(world) : world).pos });
+			}
+		});
 	}
 
 	/** Liga uma imagem à cor base, criando a UV se faltar. */
@@ -1223,9 +1620,14 @@ export class EditorState {
 		if (!this.on) return false;
 		this.pointer = { x: e.clientX, y: e.clientY };
 		const touch = e.pointerType === 'touch';
+		if (e.pointerType === 'pen') this.penSeen = true;
+		if (touch) this.taps.press(e.pointerId, e.clientX, e.clientY, e.timeStamp);
+		clearTimeout(this.holdTimer);
+		this.context = null;
 		if (!e.isPrimary) {
 			// Segundo dedo: vira gesto de câmera
 			this.press = null;
+			this.sketchDrag = this.sketchDraft = null;
 			this.box = this.knife = null;
 			if (this.stroke) this.endStroke(false);
 			return false;
@@ -1238,7 +1640,19 @@ export class EditorState {
 		}
 		this.press = { ...this.pointer, id: e.pointerId, shift: e.shiftKey, moved: false, touch };
 		if (e.button !== 0) return false;
-		if (this.isBrush && this.brushOn && !e.altKey) return this.beginStroke(e);
+		if (touch && !this.isBrush && this.tool !== 'draw') {
+			// Segurar o dedo faz o papel do botão direito
+			this.holdTimer = setTimeout(() => {
+				const p = this.press;
+				if (!p || p.moved || this.modal || this.gizmoBusy) return;
+				this.press = null;
+				this.box = this.knife = null;
+				this.openContext(p.x, p.y, true);
+			}, 500);
+		}
+		// Com caneta em uso, a caneta pinta e o dedo gira a câmera
+		if (this.isBrush && this.brushOn && !e.altKey && !(touch && this.penSeen)) return this.beginStroke(e);
+		if (this.tool === 'draw' && this.sketch) return !e.altKey && !(touch && this.penSeen) && this.sketchDown(touch);
 		if (this.tool === 'box') {
 			this.box = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY };
 			return true;
@@ -1251,7 +1665,9 @@ export class EditorState {
 	}
 
 	pointerMove(e: PointerEvent): void {
-		if (!this.on || !e.isPrimary) return;
+		if (!this.on) return;
+		if (e.pointerType === 'touch') this.taps.move(e.pointerId, e.clientX, e.clientY);
+		if (!e.isPrimary) return;
 		const p = this.press;
 		this.pointer = { x: e.clientX, y: e.clientY };
 		if (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > (p.touch ? 10 : 4)) p.moved = true;
@@ -1261,14 +1677,26 @@ export class EditorState {
 			this.updateModal(this.snap !== e.ctrlKey);
 			return;
 		}
-		if (this.box) this.box = { ...this.box, x1: e.clientX, y1: e.clientY };
+		if (this.sketchDrag) this.sketchMove();
+		else if (this.box) this.box = { ...this.box, x1: e.clientX, y1: e.clientY };
 		else if (this.knife) this.knife = { ...this.knife, x1: e.clientX, y1: e.clientY };
 		else if (this.stroke) this.continueStroke(e);
 		else if (this.isBrush && this.brushOn && this.active && e.pointerType !== 'touch') this.hoverBrush();
 	}
 
 	pointerUp(e: PointerEvent): void {
-		if (!this.on || !e.isPrimary) return;
+		if (!this.on) return;
+		clearTimeout(this.holdTimer);
+		if (e.type === 'pointercancel') this.taps.cancel();
+		const fingers = e.pointerType === 'touch' ? this.taps.release(e.pointerId, e.timeStamp) : 0;
+		if (fingers > 1) {
+			this.press = null;
+			if (this.modal) this.cancelModal();
+			else if (fingers === 2) this.undo();
+			else this.redo();
+			return;
+		}
+		if (!e.isPrimary) return;
 		const p = this.press;
 		this.press = null;
 		if (this.modal) {
@@ -1276,10 +1704,15 @@ export class EditorState {
 			return;
 		}
 		if (this.stroke) return this.endStroke(true);
+		if (this.sketchDrag) {
+			if (e.type !== 'pointercancel') return this.sketchUp(Boolean(p?.moved), e.pointerType === 'touch');
+			this.sketchDrag = this.sketchDraft = null;
+			return;
+		}
 		if (this.box) {
 			const b = this.box;
 			this.box = null;
-			if (p?.moved) return this.selectBox({ x0: Math.min(b.x0, b.x1), y0: Math.min(b.y0, b.y1), x1: Math.max(b.x0, b.x1), y1: Math.max(b.y0, b.y1) }, p.shift);
+			if (p?.moved) return this.selectBox({ x0: Math.min(b.x0, b.x1), y0: Math.min(b.y0, b.y1), x1: Math.max(b.x0, b.x1), y1: Math.max(b.y0, b.y1) }, p.shift || this.multi);
 		}
 		if (this.knife) {
 			const k = this.knife;
@@ -1288,7 +1721,26 @@ export class EditorState {
 			return;
 		}
 		if (this.gizmoBusy) return;
-		if (p && !p.moved && e.button === 0 && !this.isBrush) this.click(p.x, p.y, p.shift, p.touch, e.altKey, e.ctrlKey);
+		if (!p || p.moved || this.isBrush || e.type === 'pointercancel') return;
+		if (e.button === 2) return this.openContext(p.x, p.y, p.touch);
+		if (e.button !== 0) return;
+		const last = this.lastClick;
+		const twice = e.timeStamp - last.at < 350 && Math.hypot(p.x - last.x, p.y - last.y) < (p.touch ? 24 : 6);
+		this.lastClick = { x: p.x, y: p.y, at: twice ? 0 : e.timeStamp };
+		const shift = p.shift || this.multi;
+		const before = this.active;
+		// Dois toques: laço de arestas na edição; no modo objeto, entra na edição
+		this.click(p.x, p.y, shift, p.touch, e.altKey || (twice && this.mode === 'edit' && this.object?.kind === 'mesh'), e.ctrlKey);
+		if (twice && this.mode === 'object' && this.tool !== 'cursor' && !shift && this.active && this.active === before && this.object?.mesh) this.setMode('edit');
+	}
+
+	private openContext(x: number, y: number, touch: boolean): void {
+		if (this.tool === 'draw') return;
+		if (this.mode === 'object') {
+			const id = this.view!.pickObject(this.doc, x, y, touch ? 26 : 14);
+			if (id && !this.selected.has(id)) this.select([id]);
+		} else if (this.mode === 'edit' && !this.sel.verts.size) this.click(x, y, false, touch, false, false);
+		this.context = { x, y };
 	}
 
 	private click(x: number, y: number, shift: boolean, touch: boolean, alt: boolean, ctrl: boolean): void {
@@ -1357,7 +1809,7 @@ export class EditorState {
 			return this.setSel(extend ? merge(m, this.sel, s) : s);
 		}
 		const ids = this.doc.objects.filter((x) => {
-			if (!x.visible) return false;
+			if (!x.visible || x.guide?.locked) return false;
 			const c = v.boxOf([x.id]).getCenter(new THREE.Vector3());
 			const q = v.screen(c);
 			return q.z < 1 && q.x >= b.x0 && q.x <= b.x1 && q.y >= b.y0 && q.y <= b.y1;
@@ -1511,9 +1963,57 @@ export class EditorState {
 
 	// ---------------------------------------------------------------- Vista
 
-	lookFrom(dir: 'front' | 'back' | 'right' | 'left' | 'top' | 'bottom'): void {
-		const d: Record<string, Vec3> = { front: [0, 0, 1], back: [0, 0, -1], right: [1, 0, 0], left: [-1, 0, 0], top: [0, 1, 0], bottom: [0, -1, 0] };
-		this.view?.lookFrom(d[dir]!, null);
+	/** Vista alinhada: sem perspectiva, para medir e contornar. Girar a câmera volta ao normal. */
+	lookFrom(dir: ViewSide, box: THREE.Box3 | null = null): void {
+		if (!this.view) return;
+		const fresh = !this.ortho;
+		if (fresh) {
+			this.ortho = true;
+			this.host!.setOrtho(true);
+		}
+		this.view.lookFrom(SIDES[dir].dir, box);
+		// Só agora: durante a troca a câmera ainda está inclinada
+		if (fresh) {
+			this.autoOrtho = true;
+			this.sync();
+		}
+		this.cameraMoved();
+	}
+
+	/** Volta à vista livre em perspectiva. */
+	lookFree(): void {
+		if (this.ortho) this.leaveOrtho();
+		this.home();
+	}
+
+	private leaveOrtho(): void {
+		this.autoOrtho = false;
+		this.ortho = false;
+		this.host!.setOrtho(false);
+		this.sync();
+	}
+
+	private cameraMoved(): void {
+		const { controls } = this.host!;
+		const c = this.host!.camera().position;
+		const side = facingSide([c.x - controls.target.x, c.y - controls.target.y, c.z - controls.target.z]);
+		this.viewTick++;
+		if (this.autoOrtho && !side) return this.leaveOrtho();
+		if (side === this.side) return this.view?.alignGrid(this.ortho ? side : null);
+		this.side = side;
+		this.view?.alignGrid(this.ortho ? side : null);
+	}
+
+	toggleLock(): void {
+		this.viewLock = !this.viewLock;
+		this.applyLock();
+		this.message = this.viewLock ? 'Vista travada: arrastar desliza em vez de girar.' : 'Vista destravada.';
+	}
+
+	private applyLock(): void {
+		const { controls } = this.host!;
+		controls.mouseButtons.LEFT = this.viewLock ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE;
+		controls.touches.ONE = this.viewLock ? THREE.TOUCH.PAN : THREE.TOUCH.ROTATE;
 	}
 
 	frameSelected(): void {
@@ -1525,8 +2025,10 @@ export class EditorState {
 
 	toggleOrtho(): void {
 		this.ortho = !this.ortho;
+		this.autoOrtho = false;
 		this.host?.setOrtho(this.ortho);
 		this.sync();
+		this.cameraMoved();
 	}
 
 	setShading(s: Shading): void {
@@ -1536,6 +2038,10 @@ export class EditorState {
 
 	set<K extends 'xray' | 'overlays' | 'tool' | 'pivotMode' | 'snap'>(key: K, value: this[K]): void {
 		this[key] = value;
+		if (key === 'tool') {
+			this.sketch = this.sketchDraft = this.sketchDrag = null;
+			if (value === 'draw') this.startSketch();
+		}
 		this.sync();
 	}
 
@@ -1652,6 +2158,12 @@ export class EditorState {
 			} else if (k === 'g' || k === 'r' || k === 's') this.beginModal(({ g: 'move', r: 'rotate', s: 'scale' } as const)[k]);
 			return true;
 		}
+		if (this.sketch && !ctrl && ['escape', 'enter', 'backspace'].includes(k)) {
+			if (k === 'escape') this.set('tool', 'select');
+			else if (k === 'enter') this.finishSketch();
+			else this.undoPoint();
+			return true;
+		}
 		if (ctrl && k === 'z') {
 			if (e.shiftKey) this.redo();
 			else this.undo();
@@ -1675,11 +2187,12 @@ export class EditorState {
 		};
 		const move: Record<string, () => void> = {
 			g: () => this.beginModal('move'), r: () => this.beginModal('rotate'), s: () => this.beginModal('scale'), b: () => this.set('tool', this.tool === 'box' ? 'select' : 'box'), w: () => this.set('tool', 'select'),
+			d: () => this.set('tool', this.tool === 'draw' ? 'select' : 'draw'),
 			a: () => this.selectAll(true), 'alt+a': () => this.selectAll(false), 'ctrl+i': () => this.selectMore('invert')
 		};
 		const object: Record<string, () => void> = {
 			x: () => this.deleteSelected(), delete: () => this.deleteSelected(), 'shift+d': () => this.duplicate(), 'ctrl+j': () => this.join(), 'ctrl+p': () => this.setParent(), 'alt+p': () => this.setParent(true),
-			'ctrl+a': () => this.applyTransform('all'), h: () => this.hide(false), 'alt+h': () => this.hide(true), i: () => this.keySelected(), 'alt+i': () => this.deleteKey(), 'ctrl+c': () => this.copy(), 'ctrl+v': () => this.paste(), 'shift+c': () => this.snapTo('cursor-origin')
+			'ctrl+a': () => this.applyTransform('all'), h: () => this.hide(false), 'alt+h': () => this.hide(true), i: () => this.keySelected(), 'alt+i': () => this.deleteKey(), 'ctrl+c': () => this.copy(), 'shift+c': () => this.snapTo('cursor-origin')
 		};
 		const edit: Record<string, () => void> = {
 			'1': () => this.setSelectMode('vert'), '2': () => this.setSelectMode('edge'), '3': () => this.setSelectMode('face'), o: () => (this.proportional = !this.proportional), k: () => this.set('tool', this.tool === 'knife' ? 'select' : 'knife'),
@@ -1699,6 +2212,13 @@ export class EditorState {
 		run?.();
 		return Boolean(run);
 	}
+}
+
+/** Tira do documento as imagens que só serviam a guias removidas. */
+function dropGuideImages(before: EditorDoc, after: EditorDoc): EditorDoc {
+	const used = new Set(after.objects.map((o) => o.guide?.image));
+	const gone = new Set(before.objects.map((o) => o.guide?.image).filter((id) => id && !used.has(id)));
+	return gone.size ? { ...after, images: after.images.filter((i) => !gone.has(i.id)) } : after;
 }
 
 function merge(m: PolyMesh, a: Selection, b: Selection): Selection {

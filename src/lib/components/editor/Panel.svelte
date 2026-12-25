@@ -9,6 +9,7 @@
 	import { RIG_PRESETS } from '$lib/core/mesh/skinning';
 	import type { PaintChannel } from '$lib/state/editor.svelte';
 	import type { StudioState } from '$lib/state/studio.svelte';
+	import GuideFields from './GuideFields.svelte';
 	import NumberField from './NumberField.svelte';
 	import ParamField from './ParamField.svelte';
 	import SocketValue from './SocketValue.svelte';
@@ -52,6 +53,7 @@
 	});
 	const pose = $derived(ed.mode === 'pose' && ed.bone ? (o?.pose?.[ed.bone] ?? IDENTITY) : null);
 	const transform = $derived(pose ?? o);
+	const size = $derived(ed.dimensions());
 	const light = $derived(o?.light);
 	const mat = $derived(ed.material);
 	const bsdf = $derived(ed.material?.graph.nodes.find((n) => n.type === 'principled'));
@@ -209,6 +211,7 @@
 			{/if}
 		{/if}
 	{:else if tab === 'scene'}
+		<label class="block space-y-1 text-xs text-ink-muted">Nome do projeto<input type="text" value={studio.activeAssetName} onchange={(e) => (studio.activeAssetName = e.currentTarget.value.trim() || studio.activeAssetName)} class="field" /></label>
 		{#if !tree.length}{@render nothing('Cena vazia.')}{/if}
 		<ul aria-label="Objetos da cena" class="max-h-64 overflow-y-auto rounded-md border border-border-subtle" data-scroll>
 			{#each tree as row (row.o.id)}
@@ -243,6 +246,16 @@
 	{:else if tab === 'object'}
 		<label class="block space-y-1 text-xs text-ink-muted">Nome<input type="text" value={o.name} onchange={(e) => ed.patch(o.id, { name: e.currentTarget.value.trim() || o.name }, 'Renomear')} class="field" /></label>
 		{#if ed.mode !== 'pose'}{@render transformFields()}{/if}
+		{#if o.guide}<GuideFields {ed} {o} />{/if}
+		{#if size}
+			<div>
+				<p class="mb-0.5 text-xs text-ink-muted">Dimensões</p>
+				<div class="grid grid-cols-3 gap-1">
+					{#each [0, 1, 2] as i (i)}<NumberField bare label="Dimensão {'XYZ'[i]}" min={0} value={size[i]!} onchange={(v) => ed.setDimension(i, v)} />{/each}
+				</div>
+			</div>
+			<button type="button" class="btn w-full" onclick={() => ed.dropToFloor()}>Colocar no chão</button>
+		{/if}
 		{#if light}
 			<label class="block space-y-1 text-xs text-ink-muted">Tipo de luz
 				<select value={light.type} onchange={(e) => ed.patch(o.id, { light: { ...light, type: e.currentTarget.value as typeof light.type } }, 'Luz')} class="field"><option value="point">Pontual</option><option value="sun">Sol</option><option value="spot">Spot</option><option value="area">Área</option></select>
@@ -276,6 +289,10 @@
 	{:else if o.kind !== 'mesh'}
 		{@render nothing('Só malhas têm modificadores e materiais.')}
 	{:else if tab === 'modifiers'}
+		<div class="grid grid-cols-2 gap-1.5">
+			<button type="button" aria-pressed={ed.hasMirror} onclick={() => ed.toggleSymmetry()} class="btn {ed.hasMirror ? 'btn-on' : ''}">Simetria</button>
+			<button type="button" aria-pressed={ed.hasSubsurf} onclick={() => ed.toggleSubsurf()} class="btn {ed.hasSubsurf ? 'btn-on' : ''}">Suavizar</button>
+		</div>
 		<select aria-label="Adicionar modificador" value="" onchange={(e) => { if (e.currentTarget.value) ed.addModifier(e.currentTarget.value as ModifierKind); e.currentTarget.value = ''; }} class="field">
 			<option value="">Adicionar modificador…</option>
 			{#each Object.entries(MODIFIERS) as [id, m] (id)}<option value={id}>{m.label}</option>{/each}

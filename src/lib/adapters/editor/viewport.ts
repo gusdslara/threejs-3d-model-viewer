@@ -8,6 +8,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { MeshBVH } from 'three-mesh-bvh';
 import { IDENTITY, type EditorDoc, type EdObject, type ImageDoc, type MaterialDoc } from '$lib/core/editor/document';
 import { applyModifiers, type Modifier } from '$lib/core/mesh/modifiers';
+import type { ViewSide } from '$lib/core/mesh/sketch';
 import { toRenderBuffers, type EdgeKey, type PolyMesh, type RenderBuffers, type Vec3 } from '$lib/core/mesh/poly-mesh';
 import { MASK_GROUP } from '$lib/core/mesh/sculpt';
 import type { SelectMode, Selection } from '$lib/core/mesh/selection';
@@ -64,6 +65,7 @@ interface Rec {
 	colorKey?: unknown;
 	material?: unknown;
 	bvh?: MeshBVH;
+	guide?: THREE.Mesh;
 }
 
 const ORANGE = new THREE.Color('#ff9d2e');
@@ -78,6 +80,11 @@ const towardCamera = (): Node => {
 	const near = T.vec4(v.mul(0.998), 1);
 	const flat = T.vec4(v.add(T.vec3(0, 0, 0.01)), 1);
 	return (T.cameraProjectionMatrix as Node).mul(T.mix(near, flat, ortho));
+};
+/** Guia no fundo: fica no lugar certo da tela, mas atrás de tudo. */
+const atFarPlane = (): Node => {
+	const clip = (T.cameraProjectionMatrix as Node).mul(T.vec4(T.positionView, 1)).toVar();
+	return T.vec4(clip.xy, clip.w.mul(0.99999), clip.w);
 };
 const SEAM = new THREE.Color('#ff4040');
 
@@ -143,9 +150,10 @@ export class EditorViewport {
 		this.root.name = 'editor';
 		host.scene.add(this.overlay, this.pivot);
 		this.gizmo = new TransformControls(host.camera(), host.renderer.domElement);
-		this.gizmo.setSize(0.85);
+		// Alças maiores para o dedo
+		this.gizmo.setSize(matchMedia('(pointer: coarse)').matches ? 1.2 : 0.85);
 		host.scene.add(this.gizmo.getHelper());
-		this.outlineMat = new MeshBasicNodeMaterial({ color: ORANGE, side: THREE.BackSide });
+		this.outlineMat = new MeshBasicNodeMaterial({ color: ORANGE, side: THREE.BackSide, transparent: true });
 		(this.outlineMat as Node).positionNode = T.positionLocal.add(T.attribute('vn', 'vec3').mul(T.uniform(0.004).onObjectUpdate(({ object, camera }: Node) => {
 			const scale = object.getWorldScale(new THREE.Vector3());
 			const size = Math.max((scale.x + scale.y + scale.z) / 3, 1e-6);
@@ -312,6 +320,7 @@ export class EditorViewport {
 	}
 
 	private disposeRec(r: Rec): void {
+		(r.guide?.material as THREE.Material | undefined)?.dispose();
 		r.obj.removeFromParent();
 		r.obj.traverse((x) => {
 			if ((x as THREE.Mesh).geometry) (x as THREE.Mesh).geometry.dispose();
@@ -328,6 +337,7 @@ export class EditorViewport {
 		this.problem = null;
 		this.attach();
 		const { doc } = s;
+		this.setXray(s.xray && s.overlays);
 		const alive = new Set(doc.objects.map((o) => o.id));
 		for (const [id, r] of this.recs) if (!alive.has(id)) {
 			this.disposeRec(r);
@@ -353,6 +363,7 @@ export class EditorViewport {
 		for (const o of doc.objects) {
 			const r = this.recs.get(o.id)!;
 			if (o.kind === 'mesh') this.syncMesh(o, r, s);
+			else if (o.guide) this.syncGuide(o, r, s);
 			else if (o.kind !== 'armature') this.syncHelper(o, r, s);
 			r.obj.visible = o.visible;
 		}
@@ -425,6 +436,8 @@ export class EditorViewport {
 				r.outline = new THREE.Mesh(geometry, this.outlineMat);
 				r.outline.raycast = () => undefined;
 				r.outline.name = '.contorno';
+				// Depois das malhas translúcidas: o miolo é barrado pela profundidade delas
+				r.outline.renderOrder = 5;
 				r.obj.add(r.outline);
 			}
 			r.mesh.castShadow = r.mesh.receiveShadow = true;
@@ -508,6 +521,49 @@ export class EditorViewport {
 		g.computeBoundingSphere();
 		r.bvh?.refit();
 		this.host.refresh();
+	}
+
+	/** Raio X: a malha fica translúcida e deixa ver a guia e o que está atrás. */
+	private setXray(on: boolean): void {
+		for (const m of [this.solid, this.painted]) if (m.transparent !== on) {
+			m.transparent = on;
+			m.opacity = on ? 0.45 : 1;
+			m.needsUpdate = true;
+		}
+	}
+
+	private syncGuide(o: EdObject, r: Rec, s: ViewState): void {
+		const g = o.guide!;
+		const im = s.doc.images.find((x) => x.id === g.image);
+		const key = [g.image, ref(im?.data), g.aspect, g.size, g.depth, g.alignedOnly].join();
+		if (r.key !== key) {
+			r.key = key;
+			r.guide?.geometry.dispose();
+			(r.guide?.material as THREE.Material | undefined)?.dispose();
+			r.guide?.removeFromParent();
+			r.helper?.removeFromParent();
+			const [w, h] = [g.size * g.aspect, g.size];
+			const mat = new MeshBasicNodeMaterial({ transparent: true, side: THREE.DoubleSide, depthWrite: false, depthTest: g.depth !== 'front', toneMapped: false });
+			const color = im ? (T.texture as Node)(this.texture(im)) : T.vec4(1, 0, 1, 1);
+			const opacity = T.uniform(g.opacity);
+			// Perto de alinhada aparece inteira; de lado, some para não atrapalhar
+			const facing = (T.normalView as Node).z.abs();
+			const node = mat as Node;
+			node.colorNode = color.rgb;
+			node.opacityNode = color.a.mul(opacity).mul(g.alignedOnly ? facing.smoothstep(0.97, 0.995) : 1);
+			if (g.depth === 'back') node.vertexNode = atFarPlane();
+			mat.userData.opacity = opacity;
+			r.guide = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+			r.guide.name = '.guia';
+			r.guide.renderOrder = g.depth === 'front' ? 12 : -5;
+			r.guide.raycast = () => undefined;
+			const c: Vec3[] = [[-w / 2, -h / 2, 0], [w / 2, -h / 2, 0], [w / 2, h / 2, 0], [-w / 2, h / 2, 0]];
+			r.helper = this.lines(c.flatMap((p, i) => [p, c[(i + 1) % 4]!]), '#ff9d2e', false);
+			r.obj.add(r.guide, r.helper);
+		}
+		(r.guide!.material as THREE.Material).userData.opacity.value = g.opacity;
+		r.guide!.visible = s.overlays;
+		r.helper!.visible = s.overlays && s.selected.has(o.id);
 	}
 
 	private syncHelper(o: EdObject, r: Rec, s: ViewState): void {
@@ -606,9 +662,18 @@ export class EditorViewport {
 		scene.environment = lit ? this.env : null;
 		scene.environmentIntensity = rendered ? s.doc.world.strength * 0.35 : 0.6;
 		(scene.background as THREE.Color).set(rendered ? s.doc.world.color : EDIT_BACKGROUND);
-		const grid = scene.children.find((c) => c.type === 'GridHelper') as THREE.GridHelper | undefined;
-		(grid?.material as THREE.LineBasicMaterial | undefined)?.color.setScalar(rendered ? 1 : 2.4);
+		(this.grid?.material as THREE.LineBasicMaterial | undefined)?.color.setScalar(rendered ? 1 : 2.4);
 		renderer.shadowMap.enabled = true;
+	}
+
+	private get grid(): THREE.GridHelper | undefined {
+		return this.host.scene.children.find((c) => c.type === 'GridHelper') as THREE.GridHelper | undefined;
+	}
+
+	/** De frente ou de lado, a grade do chão vira um risco: ela gira para ficar de frente para a vista. */
+	alignGrid(side: ViewSide | null): void {
+		this.grid?.rotation.set(side === 'front' || side === 'back' ? Math.PI / 2 : 0, 0, side === 'right' || side === 'left' ? Math.PI / 2 : 0);
+		this.host.redraw();
 	}
 
 	/** Ao sair do editor: some com gizmos e contornos, mantém os objetos. */
@@ -620,8 +685,8 @@ export class EditorViewport {
 		this.sync({ ...this.state, mode: 'object', selected: new Set(), active: null, overlays: false, shading: this.state.shading === 'solid' || this.state.shading === 'wireframe' ? 'material' : this.state.shading });
 		this.cursorMark.visible = false;
 		if (this.state.shading !== 'rendered') (this.host.scene.background as THREE.Color).set('#0f1115');
-		const grid = this.host.scene.children.find((c) => c.type === 'GridHelper') as THREE.GridHelper | undefined;
-		(grid?.material as THREE.LineBasicMaterial | undefined)?.color.setScalar(1);
+		this.alignGrid(null);
+		(this.grid?.material as THREE.LineBasicMaterial | undefined)?.color.setScalar(1);
 	}
 
 	// ---------------------------------------------------------------- Malha de edição
@@ -777,14 +842,21 @@ export class EditorViewport {
 		const { controls } = this.host;
 		const cam = this.host.camera();
 		const target = box && !box.isEmpty() ? box.getCenter(new THREE.Vector3()) : controls.target.clone();
-		const reach = box && !box.isEmpty() ? Math.max(box.getSize(new THREE.Vector3()).length() * 2.1, 0.5) : cam.position.distanceTo(controls.target);
+		const full = box && !box.isEmpty() ? box.getSize(new THREE.Vector3()) : null;
+		const screen = this.host.renderer.domElement.getBoundingClientRect();
+		// Numa tela estreita é a largura que limita
+		const reach = full ? Math.max(full.length() * 2.1 * Math.max(1, (0.75 * screen.height) / Math.max(screen.width, 1)), 0.5) : cam.position.distanceTo(controls.target);
 		const d = dir ? new THREE.Vector3(...dir) : cam.position.clone().sub(controls.target).normalize();
 		// Direto de cima, OrbitControls precisa de um desvio mínimo para ter um "para cima"
 		if (Math.abs(d.y) > 0.999) d.z += 1e-4;
 		controls.target.copy(target);
 		cam.position.copy(target).addScaledVector(d.normalize(), reach);
 		if (cam instanceof THREE.OrthographicCamera && box) {
-			cam.zoom = (cam.top - cam.bottom) / reach;
+			// De frente dá para medir: preenche o espaço livre entre as barras
+			const [w, h] = !dir || !full ? [0, 0] : dir[0] ? [full.z, full.y] : dir[1] ? [full.x, full.z] : [full.x, full.y];
+			const free = [Math.max(screen.width - 130, 80), Math.max(screen.height - (screen.height < 420 ? 130 : 250), 80)] as const;
+			const tight = Math.max(h / free[1], w / free[0]) * screen.height * 1.04;
+			cam.zoom = (cam.top - cam.bottom) / (tight || reach);
 			cam.updateProjectionMatrix();
 		}
 		controls.maxDistance = Math.max(reach * 20, 100);
@@ -800,7 +872,7 @@ export class EditorViewport {
 			if (verts && m) {
 				const w = this.worldMatrix(id);
 				for (const v of verts) box.expandByPoint(new THREE.Vector3(...m.getVert(v)).applyMatrix4(w));
-			} else if (r.mesh) box.union(new THREE.Box3().setFromObject(r.mesh));
+			} else if (r.mesh ?? r.guide) box.union(new THREE.Box3().setFromObject((r.mesh ?? r.guide)!));
 			else box.expandByPoint(new THREE.Vector3().setFromMatrixPosition(this.worldMatrix(id)));
 		}
 		return box;
@@ -870,6 +942,11 @@ export class EditorViewport {
 		let best: { id: string; d: number } | null = null;
 		for (const o of doc.objects) {
 			if (!o.visible) continue;
+			if (o.guide) {
+				const d = o.guide.locked ? null : this.hitGuide(o, x, y);
+				if (d !== null && (!best || d < best.d)) best = { id: o.id, d };
+				continue;
+			}
 			if (o.kind === 'mesh') {
 				const h = this.hitMesh(o.id, x, y);
 				if (h && (!best || h.distance < best.d)) best = { id: o.id, d: h.distance };
@@ -883,6 +960,15 @@ export class EditorViewport {
 			if (near) return o.id;
 		}
 		return best?.id ?? null;
+	}
+
+	/** Distância até uma guia destravada; as de fundo perdem para qualquer objeto. */
+	private hitGuide(o: EdObject, x: number, y: number): number | null {
+		const ray = this.ray(x, y);
+		const p = ray.clone().applyMatrix4(this.worldMatrix(o.id).invert()).intersectPlane(new THREE.Plane(new THREE.Vector3(0, 0, 1), 0), new THREE.Vector3());
+		const g = o.guide!;
+		if (!p || Math.abs(p.x) > (g.size * g.aspect) / 2 || Math.abs(p.y) > g.size / 2) return null;
+		return g.depth === 'front' ? 0 : g.depth === 'back' ? 1e9 : p.applyMatrix4(this.worldMatrix(o.id)).distanceTo(ray.origin);
 	}
 
 	pickBone(id: string, x: number, y: number, slop: number): string | null {

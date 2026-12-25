@@ -16,7 +16,7 @@ import type { NeuralDevice, NeuralJob, NeuralJobResults } from '$lib/core/domain
 import type { RuntimeCapabilities } from '$lib/core/domain/capabilities';
 import type { ExportFormat, SceneStats, WorkspaceMode } from '$lib/core/domain/mode';
 import type { SavedProjectMeta } from '$lib/core/domain/project';
-import { EditorState } from './editor.svelte';
+import { EditorState, type StartKind } from './editor.svelte';
 
 export interface DemoModelOption {
 	id: string;
@@ -59,6 +59,11 @@ export const DEMO_MODELS: readonly DemoModelOption[] = [
 		description: 'Base geométrica para modelagem'
 	}
 ];
+
+/** Registro do salvamento automático; não aparece na lista da Biblioteca. */
+const AUTOSAVE = 'autosave';
+// randomUUID não existe em páginas HTTP comuns
+const newProjectId = (): string => crypto.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
 const isProject = (fileName: string): boolean => /\.studio3d$/i.test(fileName);
 
@@ -123,6 +128,11 @@ export class StudioState {
 	readonly editor = new EditorState();
 	private readonly capsAdapter = new BrowserCapabilitiesAdapter();
 	private readonly storage = new LocalProjectStorageAdapter();
+	/** Projeto da Biblioteca que está aberto: Salvar atualiza ele. */
+	private projectId: string | null = null;
+	private savedDoc = $state.raw<unknown>(null);
+	/** Conteúdo que veio pronto e nunca foi salvo (gerado por IA ou recuperado). */
+	private fresh = $state(false);
 	private jobAbort: AbortController | null = null;
 	private unsubStats: (() => void) | null = null;
 
@@ -145,7 +155,7 @@ export class StudioState {
 			const backend = await this.engine.mount(container);
 			this.editor.attach(this.engine.editorHost());
 			this.statusMessage = `Engine pronta (${backend.toUpperCase()}) — cena vazia`;
-			await Promise.all([this.refreshLibrary(), this.refreshStorageUsage(), this.recoverInterruptedJob()]);
+			await Promise.all([this.refreshLibrary(true), this.refreshStorageUsage(), this.recoverInterruptedJob()]);
 		} catch (err) {
 			this.errorMessage = err instanceof Error ? err.message : String(err);
 			this.statusMessage = 'Falha ao inicializar viewport';
@@ -182,7 +192,8 @@ export class StudioState {
 				this.editor.adopt(this.engine.restRoot(), this.activeAssetName, this.engine.animations);
 			} else {
 				this.editor.startWithCube();
-				this.activeAssetName = 'Nova cena';
+				this.activeAssetName = this.freeName();
+				this.forget();
 			}
 			this.engine.handOver();
 			this.editorOwns = true;
@@ -200,6 +211,7 @@ export class StudioState {
 	private took(name: string, fileName: string, buffer: ArrayBuffer | null): void {
 		this.editorOwns = false;
 		this.editor.reset();
+		this.forget();
 		this.loaded = true;
 		this.activeAssetName = name;
 		this.activeFileName = fileName;
@@ -212,22 +224,122 @@ export class StudioState {
 		else this.engine.resetCamera();
 	}
 
-	newScene(): void {
+	/** Há trabalho que ainda não está na Biblioteca. */
+	get unsaved(): boolean {
+		return this.hasModel && (this.fresh || (this.editorOwns && this.editor.canUndo && this.editor.doc !== this.savedDoc));
+	}
+
+	/** Antes de trocar a cena, guarda na Biblioteca o que não foi salvo. Devolve false se a pessoa desistir. */
+	private async keepCurrent(): Promise<boolean> {
+		if (!this.unsaved) return true;
+		const name = this.activeAssetName;
+		if (await this.saveCurrentToLibrary()) {
+			this.editor.message = `"${name}" foi guardado na Biblioteca.`;
+			return true;
+		}
+		return confirm(`Não foi possível guardar "${name}" na Biblioteca. Continuar e perder a cena atual?`);
+	}
+
+	/** Começa um modelo do zero, já no editor. */
+	async newModel(kind: StartKind): Promise<boolean> {
+		if (!(await this.keepCurrent())) return false;
 		this.engine.clearScene();
-		this.editorOwns = false;
-		this.editor.reset();
-		this.activeAssetName = 'Cena vazia';
+		this.editor.startWith(kind);
+		this.engine.handOver();
+		this.editorOwns = true;
+		this.loaded = false;
+		this.activeAssetName = this.freeName();
 		this.activeFileName = '';
 		this.activeBuffer = null;
-		this.loaded = false;
+		this.forget();
 		this.errorMessage = null;
-		if (this.mode === 'edit') this.enterEditor();
-		this.statusMessage = 'Nova cena vazia';
+		this.mode = 'edit';
+		this.autoRotate = false;
+		this.engine.setAutoRotate(false);
+		if (this.wireframe) this.toggleWireframe();
+		this.editor.open();
+		if (kind === 'draw') this.editor.drawFrom('front');
+		this.statusMessage = 'Novo modelo';
+		return true;
+	}
+
+	/** Novo modelo, Novo modelo 2… para não se confundirem na Biblioteca. */
+	private freeName(): string {
+		const used = new Set(this.savedProjects.map((p) => p.name));
+		let name = 'Novo modelo';
+		for (let i = 2; used.has(name); i++) name = 'Novo modelo ' + i;
+		return name;
+	}
+
+	private forget(): void {
+		this.projectId = null;
+		this.savedDoc = null;
+		this.fresh = false;
+	}
+
+	// ---------------------------------------------------------------- Salvamento automático
+
+	/** Trabalho de uma sessão anterior que fechou sem salvar. */
+	recovery = $state<SavedProjectMeta | null>(null);
+	private autosaveTimer: ReturnType<typeof setTimeout> | undefined;
+	private autosaving = false;
+	private autosavedDoc: unknown = null;
+
+	scheduleAutosave(): void {
+		clearTimeout(this.autosaveTimer);
+		if (this.unsaved && this.editorOwns) this.autosaveTimer = setTimeout(() => void this.autosave(), this.stats.triangles > 300_000 ? 30_000 : 4000);
+	}
+
+	async autosave(): Promise<void> {
+		clearTimeout(this.autosaveTimer);
+		const doc = this.editor.doc;
+		if (this.autosaving || this.aiBusy || !this.editorOwns || !this.unsaved || doc === this.autosavedDoc) return;
+		this.autosaving = true;
+		try {
+			await this.keepRecovery();
+			const data = await this.editor.save();
+			const now = Date.now();
+			await this.storage.saveProject(
+				{ id: AUTOSAVE, name: this.activeAssetName, kind: 'mesh', origin: 'generated', fileName: 'autosave.studio3d', byteSize: data.byteLength, createdAt: now, updatedAt: now, opfsPath: 'projects/autosave/autosave.studio3d' },
+				data.buffer
+			);
+			this.autosavedDoc = doc;
+		} catch (err) {
+			console.warn('[studio] salvamento automático falhou:', err);
+		} finally {
+			this.autosaving = false;
+		}
+	}
+
+	/** O que sobrou da sessão anterior vai para a Biblioteca antes de ser sobrescrito. */
+	private async keepRecovery(): Promise<void> {
+		const old = this.recovery;
+		if (!old) return;
+		const id = newProjectId();
+		await this.storage.saveProject({ ...old, id, name: old.name + ' (recuperado)', opfsPath: `projects/${id}/${old.fileName}` }, await this.storage.readProjectData(old));
+		this.recovery = null;
+		await this.refreshLibrary();
+	}
+
+	async resumeRecovery(): Promise<void> {
+		const meta = this.recovery;
+		if (!meta) return;
+		this.isLoading = true;
+		try {
+			await this.openProject(meta.name, await this.storage.readProjectData(meta), 'edit');
+			this.recovery = null;
+			this.fresh = true;
+			this.autosavedDoc = this.editor.doc;
+		} catch (err) {
+			this.errorMessage = err instanceof Error ? err.message : String(err);
+		} finally {
+			this.isLoading = false;
+		}
 	}
 
 	async openDemo(demoId: string): Promise<void> {
 		const demo = DEMO_MODELS.find((d) => d.id === demoId);
-		if (!demo) return;
+		if (!demo || !(await this.keepCurrent())) return;
 		if (demo.kind === 'gltf' && demo.url && demo.fileName) {
 			await this.loadFromUrl(demo.name, `${base}${demo.url}`, demo.fileName);
 		} else if (demo.primitive) {
@@ -378,6 +490,7 @@ export class StudioState {
 		const model = findModel(this.imageModelId);
 		const output = this.output === 'splat' ? 'splat' : 'mesh';
 		const merge = this.canAddToScene && this.addToScene;
+		if (!merge && !(await this.keepCurrent())) return;
 		let counts: { triangles: number; splats: number };
 		let device: NeuralDevice;
 
@@ -417,7 +530,10 @@ export class StudioState {
 
 		const name = this.sourceName || 'modelo-ia';
 		if (merge) this.mergeRoot(name);
-		else this.took(name, `${name}.${output === 'splat' ? 'splat' : 'glb'}`, null);
+		else {
+			this.took(name, `${name}.${output === 'splat' ? 'splat' : 'glb'}`, null);
+			this.fresh = true;
+		}
 		this.lastAiSummary = this.summary(model.id, device, started);
 		this.statusMessage =
 			output === 'splat'
@@ -483,6 +599,7 @@ export class StudioState {
 	}
 
 	async loadLocalFile(file: File): Promise<void> {
+		if (!(await this.keepCurrent())) return;
 		this.isLoading = true;
 		this.errorMessage = null;
 		this.statusMessage = `Abrindo ${file.name}...`;
@@ -511,6 +628,7 @@ export class StudioState {
 
 	private async openProject(name: string, buffer: ArrayBuffer, mode: WorkspaceMode): Promise<void> {
 		await this.editor.load(buffer);
+		this.forget();
 		this.engine.handOver();
 		this.editorOwns = true;
 		this.loaded = false;
@@ -550,7 +668,8 @@ export class StudioState {
 		setTimeout(() => URL.revokeObjectURL(url), 30_000);
 	}
 
-	async saveCurrentToLibrary(): Promise<void> {
+	/** Guarda na Biblioteca; se o projeto já está lá, atualiza. */
+	async saveCurrentToLibrary(): Promise<boolean> {
 		try {
 			const isSplat = !this.editorOwns && this.stats.splats > 0 && this.stats.triangles === 0;
 			const blob = this.editorOwns
@@ -558,13 +677,15 @@ export class StudioState {
 				: this.activeBuffer
 					? new Blob([this.activeBuffer])
 					: await this.engine.exportCurrent(isSplat ? 'splat' : 'glb');
+			const doc = this.editor.doc;
 			const buffer = await blob.arrayBuffer();
-			// randomUUID não existe em páginas HTTP comuns
-			const id = crypto.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 			const fileName = this.activeBuffer
 				? this.activeFileName
 				: `${(this.activeAssetName || 'modelo').replace(/[\\/:*?"<>|]/g, ' ')}.${this.editorOwns ? 'studio3d' : isSplat ? 'splat' : 'glb'}`;
 			const now = Date.now();
+			const old = this.savedProjects.find((p) => p.id === this.projectId);
+			// Mudou de nome ou formato: grava ao lado e só depois apaga o antigo
+			const id = old?.fileName === fileName ? old.id : newProjectId();
 			const meta: SavedProjectMeta = {
 				id,
 				name: this.activeAssetName || 'Projeto sem nome',
@@ -572,19 +693,28 @@ export class StudioState {
 				origin: this.activeBuffer ? 'imported' : 'generated',
 				fileName,
 				byteSize: buffer.byteLength,
-				createdAt: now,
+				createdAt: old?.createdAt ?? now,
 				updatedAt: now,
 				opfsPath: `projects/${id}/${fileName}`
 			};
 			await this.storage.saveProject(meta, buffer);
+			if (old && old.id !== id) await this.storage.deleteProject(old.id);
+			this.projectId = id;
+			this.savedDoc = doc;
+			this.fresh = false;
+			clearTimeout(this.autosaveTimer);
+			if (!this.recovery) await this.storage.deleteProject(AUTOSAVE);
 			await this.refreshLibrary();
 			this.statusMessage = `Salvo na Biblioteca Local (${(buffer.byteLength / 1024 / 1024).toFixed(2)} MB)`;
+			return true;
 		} catch (err) {
 			this.errorMessage = err instanceof Error ? err.message : String(err);
+			return false;
 		}
 	}
 
 	async openSavedProject(meta: SavedProjectMeta, targetMode: WorkspaceMode): Promise<void> {
+		if (!(await this.keepCurrent())) return;
 		this.isLoading = true;
 		this.errorMessage = null;
 		this.statusMessage = `Abrindo ${meta.name} da Biblioteca Local...`;
@@ -596,6 +726,8 @@ export class StudioState {
 				this.took(meta.name, meta.fileName, buffer);
 				this.setMode(targetMode);
 			}
+			this.projectId = meta.id;
+			this.savedDoc = this.editor.doc;
 			this.libraryOpen = false;
 			this.statusMessage = `${meta.name} aberto em modo ${targetMode === 'edit' ? 'Editar' : 'Visualizar'}`;
 		} catch (err) {
@@ -617,9 +749,11 @@ export class StudioState {
 		this.statusMessage = 'Modelos de IA removidos deste navegador';
 	}
 
-	async refreshLibrary(): Promise<void> {
+	async refreshLibrary(starting = false): Promise<void> {
 		try {
-			this.savedProjects = await this.storage.listProjects();
+			const all = await this.storage.listProjects();
+			this.savedProjects = all.filter((p) => p.id !== AUTOSAVE);
+			if (starting) this.recovery = all.find((p) => p.id === AUTOSAVE) ?? null;
 		} catch {
 			this.savedProjects = [];
 		}
@@ -663,6 +797,7 @@ export class StudioState {
 	}
 
 	destroy(): void {
+		clearTimeout(this.autosaveTimer);
 		this.cancelGeneration();
 		this.unsubStats?.();
 		this.unsubStats = null;
