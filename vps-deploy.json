@@ -15,10 +15,6 @@
   },
   "domains": [
     {
-      "domain": "3d.gustavolara.pro",
-      "proxy": "3d-studio-web:8080"
-    },
-    {
       "domain": "3dstudio.unrender.pro",
       "proxy": "3d-studio-web:8080"
     },

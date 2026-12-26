@@ -54,7 +54,7 @@ Use sempre o endereço **https**. Por HTTP o navegador bloqueia a GPU e o multi-
 
 ## Publicar na VPS
 
-`deployer up` envia o projeto, gera a imagem (`Dockerfile`) e publica em https://3d.gustavolara.pro (`vps-deploy.json`).
+`deployer up` envia o projeto, gera a imagem (`Dockerfile`) e publica em https://3dstudio.unrender.pro (`vps-deploy.json`).
 
 ## IA local
 

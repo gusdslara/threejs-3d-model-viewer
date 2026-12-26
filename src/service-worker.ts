@@ -8,7 +8,7 @@ const CACHE_NAME = `studio3d-cache-${version}`;
 /** Arquivos grandes: só entram no cache depois do primeiro uso. */
 const LAZY_PREFIXES = [`${base}/demos/`, `${base}/ort/`];
 // O runtime ONNX é servido de /ort; a cópia que o bundler emite nunca é usada
-const PRECACHE_ASSETS = [...build.filter((file) => !file.endsWith('.wasm')), ...files.filter((file) => !LAZY_PREFIXES.some((p) => file.startsWith(p)))];
+const PRECACHE_ASSETS = [`${base}/`, ...build.filter((file) => !file.endsWith('.wasm')), ...files.filter((file) => !LAZY_PREFIXES.some((p) => file.startsWith(p)))];
 
 function withIsolationHeaders(response: Response): Response {
 	if (response.status === 0 || response.type === 'opaque' || response.type === 'opaqueredirect') {
@@ -53,8 +53,9 @@ sw.addEventListener('fetch', (event) => {
 	const url = new URL(request.url);
 	if (url.origin !== sw.location.origin) return;
 
-	const isAsset = PRECACHE_ASSETS.includes(url.pathname) || files.includes(url.pathname);
 	const isNavigation = request.mode === 'navigate';
+	// Página: rede primeiro, senão uma versão nova só apareceria na segunda visita
+	const isAsset = !isNavigation && (PRECACHE_ASSETS.includes(url.pathname) || files.includes(url.pathname));
 
 	event.respondWith(
 		(async () => {
